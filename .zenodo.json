@@ -1,0 +1,41 @@
+{
+  "upload_type": "software",
+  "title": "FEMDcoupler for preparing models for FE-MD coupling",
+  "license": "MIT",
+  "access_right": "open",
+  "publication_date": "2026-02-11",
+  "creators": [
+    {
+      "name": "Laubert, Lukas",
+      "type": "Researcher",
+      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+      "orcid": "0009-0009-4524-2621"
+    }
+  ],
+  "contributors": [
+    {
+      "name": "Weber, Felix",
+      "type": "Researcher",
+      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+      "orcid": "0000-0002-5151-8075"
+    },
+    {
+      "name": "Pfaller, Sebastian",
+      "type": "Supervisor",
+      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+      "orcid": "0000-0001-8577-5048"
+    }
+  ],
+  "keywords": [
+    "molecular dynamics",
+    "finite element method",
+    "multiscale modeling",
+    "FE-MD coupling",
+    "LAMMPS",
+    "Abaqus",
+    "Gmsh",
+    "concurrent coupling",
+    "partitioned-domain",
+    "Capriccio method"
+  ]
+}
