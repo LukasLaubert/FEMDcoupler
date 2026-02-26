@@ -57,6 +57,17 @@ notch_plane = params['notch_plane']
 notch_shift = params['notch_shift']
 notch_depth = params['notch_depth']
 
+# LAMMPS preprocessing parameters (all optional, defaults ensure backward compatibility)
+lammps_minimization = params.get('lammps_minimization', False)
+lammps_command = params.get('lammps_command', 'lmp')
+lammps_potential_file = params.get('lammps_potential_file')
+lammps_units = params.get('lammps_units', 'lj')
+lammps_min_style = params.get('lammps_min_style', 'fire')
+lammps_min_criteria = params.get('lammps_min_criteria', '0.0 1e-6 1000 20000')
+lammps_min_thickness = params.get('lammps_min_thickness', 'bridge')
+lammps_pressure_bridge = params.get('lammps_pressure_bridge', False)
+lammps_pressure_target = params.get('lammps_pressure_target', 1.0)
+
 lammps_file = params['lammps_file']
 output_file = params['output_file']
 
@@ -848,6 +859,12 @@ def run_anchor_cut_process():
     global domain_min_coords, domain_max_coords # Allow modification of globals
     print("="*70); print(" LAMMPS Data Modification Script ".center(70, "=")); print("="*70)
     script_dir = os.getcwd()
+
+    # Early LAMMPS validation (before any data processing)
+    if lammps_minimization:
+        from create_lammps_preprocess import validate_lammps
+        validate_lammps(lammps_command)
+
     try:
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
         parsed_data = _parse_lammps_data_simplified(input_file)
@@ -892,17 +909,6 @@ def run_anchor_cut_process():
         ))
 
         overall_md_bounds = _calculate_overall_md_bounds(parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)
-        atom_ids_to_delete = _identify_atoms_for_removal(
-            parsed_data['atoms'], overall_md_bounds, parsed_data['box_dims'],
-            cut_width, cut_shift,
-            notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
-            md_remove_shape, tol
-        )
-        if atom_ids_to_delete:
-            print("Marked {} atoms for deletion due to cut/notch.".format(len(atom_ids_to_delete)))
-
-        current_atoms = [atom for atom in parsed_data['atoms'] if atom['id'] not in atom_ids_to_delete]
-        parsed_data['atoms'] = current_atoms
 
         interaction_specs = [
             {'key': 'bonds', 'atom_indices': [2, 3]},
@@ -910,6 +916,22 @@ def run_anchor_cut_process():
             {'key': 'dihedrals', 'atom_indices': [2, 3, 4, 5]},
             {'key': 'impropers', 'atom_indices': [2, 3, 4, 5]} 
         ]
+
+        # ==================================================================
+        # PHASE 1: Boundary-only atom removal (no notch/cut yet)
+        # ==================================================================
+        atom_ids_to_delete = _identify_atoms_for_removal(
+            parsed_data['atoms'], overall_md_bounds, parsed_data['box_dims'],
+            [None, None, None], [None, None, None],  # no cut
+            None, notch_normal, notch_plane, notch_shift, notch_depth,  # no notch (notch_width=None)
+            md_remove_shape, tol
+        )
+        if atom_ids_to_delete:
+            print("Marked {} atoms for deletion (boundary removal).".format(len(atom_ids_to_delete)))
+
+        current_atoms = [atom for atom in parsed_data['atoms'] if atom['id'] not in atom_ids_to_delete]
+        parsed_data['atoms'] = current_atoms
+
         for spec in interaction_specs:
             if parsed_data.get(spec['key']):
                 parsed_data[spec['key']] = _filter_interactions(
@@ -919,8 +941,7 @@ def run_anchor_cut_process():
         if parsed_data.get('velocities'):
             parsed_data['velocities'] = [v for v in parsed_data['velocities'] if v[0] not in atom_ids_to_delete]
 
-        
-        print("After cut/notch: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
+        print("After boundary removal: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
             len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
             len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
         ))
@@ -1037,6 +1058,166 @@ def run_anchor_cut_process():
                 print("  Deleted: {}. Total atoms removed: {}.".format(", ".join(details_parts), len(atoms_to_delete_topo)))
             else:
                 print("  No molecules or fragments found below threshold.")
+
+        # ==================================================================
+        # LAMMPS PREPROCESSING (optional energy minimization)
+        # ==================================================================
+        if lammps_minimization:
+            from create_lammps_preprocess import run_lammps_preprocess
+
+            print("\n" + "="*50)
+            print(" LAMMPS PREPROCESSING ".center(50, "="))
+            print("="*50)
+
+            # Write intermediate .data file (boundary-cut + chain-cleaned state)
+            intermediate_path = os.path.join(script_dir, output_file + "_bounTrunOnly.data")
+
+            # Prepare header counts for intermediate file
+            intermediate_header_counts = parsed_data['header_counts'].copy()
+            intermediate_header_counts['atoms'] = len(parsed_data['atoms'])
+            intermediate_header_counts['bonds'] = len(parsed_data['bonds'])
+            for spec in interaction_specs[1:]:
+                intermediate_header_counts[spec['key']] = len(parsed_data.get(spec['key'], []))
+
+            intermediate_atom_lines = [" ".join(atom['original_parts']) for atom in sorted(parsed_data['atoms'], key=lambda x: x['id'])]
+            intermediate_bond_lines = [" ".join(map(str, bond)) for bond in sorted(parsed_data['bonds'], key=lambda x: x[0])] if parsed_data['bonds'] else []
+            intermediate_velocity_lines = []
+            if parsed_data.get('velocities'):
+                intermediate_velocity_lines = [
+                    "{} 0 0 0".format(v[0]) if isinstance(v[1], int) else "{} {:.8e} {:.8e} {:.8e}".format(v[0], v[1], v[2], v[3])
+                    for v in sorted(parsed_data['velocities'], key=lambda x: x[0])
+                ]
+
+            _write_modified_lammps_file(intermediate_path, parsed_data,
+                                        intermediate_atom_lines, intermediate_bond_lines,
+                                        intermediate_velocity_lines,
+                                        intermediate_header_counts, None)
+            print("Intermediate .data written to: {}".format(intermediate_path))
+
+            # Build params dict for the preprocessing module
+            lammps_params = {
+                'lammps_command': lammps_command,
+                'lammps_units': lammps_units,
+                'lammps_min_style': lammps_min_style,
+                'lammps_min_criteria': lammps_min_criteria,
+                'lammps_min_thickness': lammps_min_thickness,
+                'lammps_potential_file': lammps_potential_file,
+                'lammps_pressure_bridge': lammps_pressure_bridge,
+                'lammps_pressure_target': lammps_pressure_target,
+                'domain_min_coords': domain_min_coords,
+                'domain_max_coords': domain_max_coords,
+                'bridge_thickness': bridge_thickness,
+            }
+
+            # Run LAMMPS minimization
+            output_file_base = os.path.join(script_dir, output_file)
+            minimized_path = run_lammps_preprocess(lammps_params, intermediate_path, output_file_base)
+
+            # Re-parse the minimized .data file (updated coords + box dims)
+            minimized_parsed = _parse_lammps_data_simplified(minimized_path)
+            
+            # Update current parsed_data with minimized results to avoid losing header info or other sections
+            parsed_data['atoms'] = minimized_parsed['atoms']
+            parsed_data['box_dims'] = minimized_parsed['box_dims']
+            parsed_data['box_bounds_lines'] = minimized_parsed['box_bounds_lines']
+            parsed_data['atom_style_info'] = minimized_parsed['atom_style_info']
+            # Header counts for atoms might change if we added/removed, but here it matches the intermediate
+            parsed_data['header_counts']['atoms'] = minimized_parsed['header_counts'].get('atoms', len(parsed_data['atoms']))
+
+            overall_md_bounds = _calculate_overall_md_bounds(
+                parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)
+
+            print("Box dimensions and atom coordinates updated from minimized system.")
+            print("="*50 + "\n")
+
+        # ==================================================================
+        # PHASE 2: Notch/Cut atom removal (uses post-minimization box dims)
+        # ==================================================================
+        any_cut = any(c is not None for c in cut_width)
+        any_notch = notch_width is not None
+        if any_cut or any_notch:
+            atom_ids_to_delete_2 = _identify_atoms_for_removal(
+                parsed_data['atoms'], overall_md_bounds, parsed_data['box_dims'],
+                cut_width, cut_shift,
+                notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
+                md_remove_shape, tol
+            )
+            if atom_ids_to_delete_2:
+                print("Marked {} atoms for deletion (notch/cut).".format(len(atom_ids_to_delete_2)))
+
+                parsed_data['atoms'] = [atom for atom in parsed_data['atoms'] if atom['id'] not in atom_ids_to_delete_2]
+
+                for spec in interaction_specs:
+                    if parsed_data.get(spec['key']):
+                        parsed_data[spec['key']] = _filter_interactions(
+                            parsed_data[spec['key']], atom_ids_to_delete_2, spec['atom_indices']
+                        )
+
+                if parsed_data.get('velocities'):
+                    parsed_data['velocities'] = [v for v in parsed_data['velocities'] if v[0] not in atom_ids_to_delete_2]
+
+                print("After notch/cut: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
+                    len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
+                    len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
+                ))
+
+            # Small molecule cleanup (2nd pass) — notch/cut may create new orphan fragments
+            if atom_ids_to_delete_2 and remove_molecules_threshold is not None and remove_molecules_threshold > 0:
+                print("Running topology-based small molecule cleanup (2nd pass, threshold: {} atoms)...".format(remove_molecules_threshold))
+
+                atom_id_map_2 = {a['id']: a for a in parsed_data['atoms']}
+                bridge_regions_cleanup_2 = []
+                if remove_bridge_interactions:
+                    bridge_regions_cleanup_2 = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, bridge_thickness, tol)
+
+                adj_2 = {atom['id']: set() for atom in parsed_data['atoms']}
+                if 'bonds' in parsed_data:
+                    for b in parsed_data['bonds']:
+                        a1, a2 = b[2], b[3]
+                        if a1 in adj_2 and a2 in adj_2:
+                            adj_2[a1].add(a2); adj_2[a2].add(a1)
+
+                visited_2 = set()
+                atoms_to_delete_topo_2 = set()
+                stats_pruned_topo_2 = {}
+
+                for aid in sorted(adj_2.keys()):
+                    if aid not in visited_2:
+                        component = []
+                        q = [aid]; visited_2.add(aid)
+                        idx = 0
+                        while idx < len(q):
+                            curr = q[idx]; idx += 1
+                            component.append(curr)
+                            for nbr in adj_2[curr]:
+                                if nbr not in visited_2:
+                                    visited_2.add(nbr); q.append(nbr)
+
+                        size = len(component)
+                        if size <= remove_molecules_threshold:
+                            delete_component = True
+                            if remove_bridge_interactions:
+                                for comp_atom_id in component:
+                                    atom_obj = atom_id_map_2.get(comp_atom_id)
+                                    if atom_obj and _is_atom_in_anchor_regions(atom_obj, bridge_regions_cleanup_2, tol):
+                                        delete_component = False
+                                        break
+                            if delete_component:
+                                for comp_atom_id in component: atoms_to_delete_topo_2.add(comp_atom_id)
+                                stats_pruned_topo_2[size] = stats_pruned_topo_2.get(size, 0) + 1
+
+                if atoms_to_delete_topo_2:
+                    parsed_data['atoms'] = [atom for atom in parsed_data['atoms'] if atom['id'] not in atoms_to_delete_topo_2]
+                    if parsed_data.get('velocities'):
+                        parsed_data['velocities'] = [v for v in parsed_data['velocities'] if v[0] not in atoms_to_delete_topo_2]
+                    for spec in interaction_specs:
+                        key = spec['key']
+                        if parsed_data.get(key):
+                            parsed_data[key] = _filter_interactions(parsed_data[key], atoms_to_delete_topo_2, spec['atom_indices'])
+                    details_parts = ["{} molecules of size {}".format(count, size) for size, count in sorted(stats_pruned_topo_2.items())]
+                    print("  Deleted: {}. Total atoms removed: {}.".format(", ".join(details_parts), len(atoms_to_delete_topo_2)))
+                else:
+                    print("  No molecules or fragments found below threshold (2nd pass).")
 
         if dpd_thickness is not None and dpd_thickness > 0:
             print("dpd_thickness is active. Re-typing atoms in boundary regions.")

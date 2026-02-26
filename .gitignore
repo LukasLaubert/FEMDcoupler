@@ -1,0 +1,21 @@
+# Support folders
+_*
+
+# Scenario-specific files
+FEMDcoupler_params_*.py
+boundary_sets_*.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Generation outputs
+*.setup/
+*_genFE.log
+*_genMD.log
+*.cae
+*.jnl
+*.rpy
+*.inp
+*.msh
+*.data

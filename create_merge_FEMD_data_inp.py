@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import time
 import re
 from collections import OrderedDict
 import glob
@@ -298,6 +299,25 @@ def run_femd_merger():
             
             datafile_path = os.path.splitext(params['output_file'])[0] + '.data'
             inpfile_path = os.path.splitext(params['output_file'])[0] + '.inp'
+
+            print("\nWaiting for required files to merge: ")
+            print("  - MD Data: {}".format(datafile_path))
+            print("  - FE Mesh: {}".format(inpfile_path))
+            
+            wait_start = time.time()
+            last_heartbeat = wait_start
+            while not (os.path.exists(datafile_path) and os.path.exists(inpfile_path)):
+                time.sleep(1)
+                now = time.time()
+                if now - last_heartbeat > 30:
+                    elapsed = int(now - wait_start)
+                    missing = []
+                    if not os.path.exists(datafile_path): missing.append("MD Data")
+                    if not os.path.exists(inpfile_path): missing.append("FE Mesh")
+                    print("  ... still waiting for {} ({}s elapsed) ...".format(" and ".join(missing), elapsed))
+                    last_heartbeat = now
+            
+            print("Required files found. Proceeding with merge.\n")
             cellset_names = ["FE", "BD"] if params['bridge_cellset'] else ["FE"]
         else:
             print("INFO: No config file specified, searching for default files in current directory.")
@@ -410,12 +430,15 @@ if __name__ == "__main__":
 
                 print("\nOrganizing setup files into: {}".format(setup_dir))
                 
-                # Files to move: .json, merged .data, .cae, and logs
+                # Files to move: .json, merged .data, .cae, logs, and LAMMPS preprocess items
                 # Note: original .inp and unmerged .data stay in the main folder
                 files_to_move = [
                     config_file_init,
                     output_base + "_FEMD_merged.data",
-                    output_base + ".cae" # Abaqus project file
+                    output_base + ".cae", # Abaqus project file
+                    output_base + "_bounTrunOnly.data",
+                    output_base + "_bounTrunPostMin.data",
+                    output_base + "_preprocess.in"
                 ]
                 
                 # Add logs

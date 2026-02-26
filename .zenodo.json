@@ -3,7 +3,7 @@
   "title": "FEMDcoupler for preparing models for FE-MD coupling",
   "license": "MIT",
   "access_right": "open",
-  "publication_date": "2026-02-11",
+  "publication_date": "2026-02-26",
   "creators": [
     {
       "name": "Laubert, Lukas",
@@ -13,12 +13,6 @@
     }
   ],
   "contributors": [
-    {
-      "name": "Weber, Felix",
-      "type": "Researcher",
-      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
-      "orcid": "0000-0002-5151-8075"
-    },
     {
       "name": "Pfaller, Sebastian",
       "type": "Supervisor",
