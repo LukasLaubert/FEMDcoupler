@@ -1075,10 +1075,10 @@ def run_anchor_cut_process():
             print(" LAMMPS PREPROCESSING ".center(50, "="))
             print("="*50)
 
-            # Write intermediate .data file (boundary-cut + chain-cleaned state)
-            intermediate_path = os.path.join(script_dir, output_file + "_bounTrunOnly.data")
-
-            # Prepare header counts for intermediate file
+            # Define the path for the _0bounTrunOnly file
+            intermediate_path = os.path.join(script_dir, output_file + "_0bounTrunOnly.data")
+            
+            # Use abaqus python module to write out intermediate data file
             intermediate_header_counts = parsed_data['header_counts'].copy()
             intermediate_header_counts['atoms'] = len(parsed_data['atoms'])
             intermediate_header_counts['bonds'] = len(parsed_data['bonds'])

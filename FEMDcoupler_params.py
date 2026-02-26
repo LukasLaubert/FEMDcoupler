@@ -79,18 +79,18 @@ class ParamConfig:
     lammps_pressure_target = 0.0  # target pressure in LAMMPS pressure units (e.g., atm for "real", bar for "metal", dimensionless for "lj"); only used when lammps_pressure_bridge is True
 
     # - Minimization -
-    lammps_minimization = True                   # if True, runs a LAMMPS energy minimization after boundary cutting and chain cleanup but before notch/cut, anchors, and DPD retyping; if False, entire LAMMPS block is skipped
+    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), True (legacy, maps to "pre"), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion.
     lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
     lammps_min_criteria = "0.0 1e-8 100 200"     # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
-    lammps_min_thickness = 12                    # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
+    lammps_min_thickness = "bridge"              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
-    lammps_equilibration = True                  # if True, runs a LAMMPS time integration after (or instead of) minimization
+    lammps_equilibration = True                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
     lammps_equil_steps = 200                     # number of time steps to run for equilibration
     lammps_equil_timestep = 1.0                  # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
-    lammps_equil_damp = 100.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
-    lammps_equil_thickness = 16                  # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
+    lammps_equil_damp = 500.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
+    lammps_equil_thickness = None                # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
 
 
 

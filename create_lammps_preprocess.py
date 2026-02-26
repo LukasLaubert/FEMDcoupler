@@ -103,15 +103,19 @@ def _detect_atom_style(data_filepath):
 # ==============================================================================
 # LAMMPS input script generation
 # ==============================================================================
-def _generate_lammps_script(params, intermediate_data_path, output_data_path):
+def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     """
-    Generates a LAMMPS input script string for energy minimization with
-    optional bridge pressure compensation.
+    Generates a LAMMPS input script string for energy minimization (pre/post) and equilibration with optional bridge pressure compensation.
     """
     units = params['lammps_units']
     atom_style = _detect_atom_style(intermediate_data_path)
     min_style = params['lammps_min_style']
     min_criteria = params['lammps_min_criteria']
+    
+    min_param = params.get('lammps_minimization', False)
+    do_pre = min_param in (True, 'pre', 'dual')
+    do_post = min_param in ('post', 'dual')
+    do_equil = bool(params.get('lammps_equilibration', False))
 
     # Determine boundary conditions: p where domain coord is None (PBC), s otherwise
     domain_min = params['domain_min_coords']
@@ -125,11 +129,14 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
 
     # Convert paths to forward slashes for LAMMPS compatibility
     data_path_lmp = intermediate_data_path.replace("\\", "/")
-    output_path_lmp = output_data_path.replace("\\", "/")
+    base_lmp = output_file_base.replace("\\", "/")
+    pre_path_lmp = base_lmp + "_1bounTrunPreMin.data"
+    equil_path_lmp = base_lmp + "_2bounTrunEquil.data"
+    post_path_lmp = base_lmp + "_3bounTrunPostMin.data"
 
     lines = []
     lines.append("# ==========================================================")
-    lines.append("# FEMDcoupler: LAMMPS Preprocessing (Energy Minimization)")
+    lines.append("# FEMDcoupler: LAMMPS Preprocessing (Minimization/Equil)")
     lines.append("# ==========================================================")
     lines.append("")
     lines.append("# Basic settings")
@@ -209,12 +216,18 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
             lines.append(
                 "fix fix_press_{d}lo g_bridge_{d}lo addforce {fx} {fy} {fz}".format(
                     d=d, fx=force_lo[0], fy=force_lo[1], fz=force_lo[2]))
-            lines.append("fix_modify fix_press_{d}lo energy yes".format(d=d))
+            
+            # Note: We evaluate energy if any minimization (pre or post) is requested.
+            if do_pre or do_post:
+                lines.append("fix_modify fix_press_{d}lo energy yes".format(d=d))
+            
             lines.append(
                 "fix fix_press_{d}hi g_bridge_{d}hi addforce {fx} {fy} {fz}".format(
                     d=d, fx=force_hi[0], fy=force_hi[1], fz=force_hi[2]))
-            lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
-
+            
+            if do_pre or do_post:
+                lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
+            
     lines.append("")
 
     # Resolve mobile surface thickness for minimization
@@ -258,23 +271,26 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
                 return True
         return False
 
-    if params.get('lammps_minimization', False):
+    if do_pre:
         lines.append("")
-        lines.append("# Energy minimization")
-        has_freeze_min = setup_freeze_interior(mobile_thickness, "min")
+        lines.append("# === PRE-EQUILIBRATION ENERGY MINIMIZATION ===")
+        has_freeze_pre = setup_freeze_interior(mobile_thickness, "pre")
 
+        lines.append("reset_timestep 0")
         lines.append("thermo 10")
         lines.append("min_style {}".format(min_style))
         lines.append("minimize {}".format(min_criteria))
 
-        if has_freeze_min:
-            lines.append("unfix freeze_interior_min")
+        if has_freeze_pre:
+            lines.append("unfix freeze_interior_pre")
             
         lines.append("")
-
-    if params.get('lammps_equilibration', False):
+        lines.append("write_data {} nocoeff".format(pre_path_lmp))
         lines.append("")
-        lines.append("# Time Integration (Equilibration)")
+
+    if do_equil:
+        lines.append("")
+        lines.append("# === TIME INTEGRATION (EQUILIBRATION) ===")
         
         # Unfix previous constant minimization pressure forces, apply dynamic block
         if pressure_bridge:
@@ -285,7 +301,7 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
                 lines.append("unfix fix_press_{d}hi".format(d=d))
                 lines.append("fix fix_integ_press_{d}lo g_bridge_{d}lo addforce v_force_press_{d}lo 0.0 0.0".format(d=d))
                 lines.append("fix fix_integ_press_{d}hi g_bridge_{d}hi addforce v_force_press_{d}hi 0.0 0.0".format(d=d))
-                
+
         # Resolve mobile surface thickness for equilibration
         equil_surf_param = params.get('lammps_equil_thickness', 'bridge')
         if equil_surf_param == 'bridge':
@@ -322,11 +338,39 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
         else:
             lines.append("unfix f_nvt")
             
+        # Switch back to static forces if post minimization follows
+        if pressure_bridge and do_post:
+            lines.append("")
+            lines.append("# Switch pressure compensation back to static for post-minimization")
+            for i in active_dirs:
+                d = dir_labels[i]
+                lines.append("unfix fix_integ_press_{d}lo".format(d=d))
+                lines.append("unfix fix_integ_press_{d}hi".format(d=d))
+                lines.append("fix fix_press_{d}lo g_bridge_{d}lo addforce ${{force_press_{d}lo}} 0.0 0.0".format(d=d))
+                lines.append("fix_modify fix_press_{d}lo energy yes".format(d=d))
+                lines.append("fix fix_press_{d}hi g_bridge_{d}hi addforce ${{force_press_{d}hi}} 0.0 0.0".format(d=d))
+                lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
+            
+        lines.append("")
+        lines.append("write_data {} nocoeff".format(equil_path_lmp))
         lines.append("")
 
-    lines.append("# Write system")
-    lines.append("write_data {} nocoeff".format(output_path_lmp))
-    lines.append("")
+    if do_post:
+        lines.append("")
+        lines.append("# === POST-EQUILIBRATION ENERGY MINIMIZATION ===")
+        has_freeze_post = setup_freeze_interior(mobile_thickness, "post")
+
+        lines.append("reset_timestep 0")
+        lines.append("thermo 10")
+        lines.append("min_style {}".format(min_style))
+        lines.append("minimize {}".format(min_criteria))
+
+        if has_freeze_post:
+            lines.append("unfix freeze_interior_post")
+            
+        lines.append("")
+        lines.append("write_data {} nocoeff".format(post_path_lmp))
+        lines.append("")
 
     return "\n".join(lines)
 
@@ -349,18 +393,26 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
     Returns:
         Path to the processed .data file.
     """
-    lammps_command = params['lammps_command']
+    lammps_command = params.get('lammps_command', 'lmp')
+    min_param = params.get('lammps_minimization', False)
+    do_pre = min_param in (True, 'pre', 'dual')
+    do_post = min_param in ('post', 'dual')
+    do_equil = bool(params.get('lammps_equilibration', False))
     
-    if params.get('lammps_equilibration', False):
-        processed_data_path = output_file_base + "_bounTrunEquil.data"
+    if do_post:
+        final_data_path = output_file_base + "_3bounTrunPostMin.data"
+    elif do_equil:
+        final_data_path = output_file_base + "_2bounTrunEquil.data"
+    elif do_pre:
+        final_data_path = output_file_base + "_1bounTrunPreMin.data"
     else:
-        processed_data_path = output_file_base + "_bounTrunMin.data"
+        raise ValueError("LAMMPS preprocessing was invoked without minimization or equilibration flags active.")
         
     script_path = output_file_base + "_preprocess.in"
 
     # Generate LAMMPS input script
     script_content = _generate_lammps_script(
-        params, intermediate_data_path, processed_data_path
+        params, intermediate_data_path, output_file_base
     )
 
     # Write input script
@@ -387,15 +439,15 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
         )
 
     # Verify output exists
-    if not os.path.isfile(processed_data_path):
+    if not os.path.isfile(final_data_path):
         raise RuntimeError(
-            "LAMMPS preprocessing completed but output file not found: {}".format(
-                processed_data_path
+            "LAMMPS preprocessing completed but final output file not found: {}".format(
+                final_data_path
             )
         )
 
-    print("LAMMPS preprocessing complete. Output: {}".format(processed_data_path))
-    return processed_data_path
+    print("LAMMPS preprocessing complete. Final output: {}".format(final_data_path))
+    return final_data_path
 
 
 # ==============================================================================

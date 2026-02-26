@@ -18,7 +18,8 @@ The workflow is orchestrated through a series of Python scripts that use Abaqus 
     - **Chain Truncation**: Optional truncation of molecular chains at the FE-MD boundary to ensure clean coupling interfaces.
     - **Molecule Cleanup**: Automated removal of molecules or fragments whose atom count is at or below a defined threshold, regardless of their origin (pre-existing or formed by other operations like cuts/notches/truncation).
     - **DPD Support**: Capabilities to re-type atoms near non-periodic boundaries, facilitating Dissipative Particle Dynamics (DPD) setups.
-- **MD System Minimization**: Optionally performs energy minimization of the MD system (using LAMMPS) after boundary preparation and before anchor atom and notch/cut insertion to ensure a relaxed initial state before coupling.
+- **MD System Minimization & Equilibration**: Optionally performs energy minimization and/or time integration (equilibration) of the MD system (using LAMMPS) after boundary preparation and before anchor atom and notch/cut insertion. 
+    - **Minimization modes**: Configure minimization to run before equilibration (`"pre"`), after (`"post"`), or both (`"dual"`).
 - **Configuration**: A centralized Python configuration file (`FEMDcoupler_params.py`) allows for customization of the model, from geometry and mesh size to pre-crack parameters. This script generates a JSON configuration file used by the subsequent pipeline.
 
 ## Software Requirements
@@ -26,7 +27,7 @@ The workflow is orchestrated through a series of Python scripts that use Abaqus 
 - **Abaqus/CAE** (2023 or older): Required for FE part creation and meshing. The scripts are designed to interface with the Abaqus Python environment.
     - *Note:* The **Abaqus Learning Edition** (Student Version) is fully sufficient for using this toolkit as node limitations of the Learning Edition only apply to solving analysis jobs, not to generating the model files and meshes used here.
 - **Python 3.x**: A standard Python 3 interpreter is needed to run the data processing and orchestration scripts.
-- **LAMMPS** (Optional): Required only if `lammps_minimization` is enabled. The `lmp` command (or your specified path) must be accessible.
+- **LAMMPS** (Optional): Required only if `lammps_minimization` or `lammps_equilibration` is enabled. The `lmp` command (or your specified path) must be accessible.
 
 ## Installation
 
@@ -94,7 +95,7 @@ The `FEMDcoupler` toolkit follows this sequence to build the final model:
     ```bash
     python FEMDcoupler_params.py
     ```
-2.  **`create_anchors_cut_notch.py`**: Modifies the source LAMMPS data file based on the JSON configuration to truncate atom bonds at the boundaries, performs optional **MD System Minimization** (relaxation), introduces cuts, notches, and anchor atoms as, and re-groups boundary atoms for DPD deployment.
+2.  **`create_anchors_cut_notch.py`**: Modifies the source LAMMPS data file based on the JSON configuration to truncate atom bonds at the boundaries, performs optional **LAMMPS Preprocessing** (minimization and equilibration), introduces cuts, notches, and anchor atoms, and re-groups boundary atoms for DPD deployment.
     ```bash
     python create_anchors_cut_notch.py <config_filename>.json
     ```

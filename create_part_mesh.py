@@ -127,14 +127,21 @@ notch_depth = params['notch_depth']
 output_file = params['output_file'].encode('utf-8') if sys.version_info[0] < 3 else params['output_file']
 
 # --- Flexible LAMMPS File Selection (Minimized vs. Equilibrated vs. Original) ---
-if params.get('lammps_equilibration', False) or params.get('lammps_minimization', False):
+min_param = params.get('lammps_minimization', False)
+do_pre = min_param in (True, 'pre', 'dual')
+do_post = min_param in ('post', 'dual')
+do_equil = bool(params.get('lammps_equilibration', False))
+
+if do_pre or do_post or do_equil:
     # Determine the expected processed file path
     output_file_base = os.path.splitext(output_file)[0]
     
-    if params.get('lammps_equilibration', False):
-        target_data_path = output_file_base + "_bounTrunEquil.data"
-    else:
-        target_data_path = output_file_base + "_bounTrunMin.data"
+    if do_post:
+        target_data_path = output_file_base + "_3bounTrunPostMin.data"
+    elif do_equil:
+        target_data_path = output_file_base + "_2bounTrunEquil.data"
+    elif do_pre:
+        target_data_path = output_file_base + "_1bounTrunPreMin.data"
     
     print("\nWaiting for preprocessed MD system results...")
     wait_start = time.time()
