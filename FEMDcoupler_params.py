@@ -39,6 +39,7 @@ class ParamConfig:
     
     dPBC_correction = True         # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
 
+
     # --- MD PARAMETERS ---
     dpd_thickness = 15  # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion
     anchor_placement_probability = 0.8  # probability of putting an anchor atom on a particle in the bridge_thickness region; set to 0 for having no anchors
@@ -48,6 +49,7 @@ class ParamConfig:
     truncate_chains = True              # if True, truncates border chains in directions of specified domain_min_coords and/or domain_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
     remove_molecules_threshold = 3      # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
     remove_bridge_interactions = False  # if True, removes all bonded, angle, dihedral, and improper interactions between atoms within bridging region if ALL involved atoms are inside brdige (excludes anchor bonds)
+
 
     # --- FRACTURE PARAMETERS ---
     # - GENERAL -
@@ -67,16 +69,28 @@ class ParamConfig:
     notch_shift = 0  # shift perpendicular to the normal direction of the cut notch; "None" is interpreted as 0
     notch_depth = None  # depth of the notch measured from outer notch_plane FE surface (going inside the part no matter if positive or negative); "None" specifies that the notch ranges until the middle of the MD region
 
-    # --- LAMMPS MINIMIZATION ---
-    lammps_minimization = True                   # if True, runs a LAMMPS energy minimization after boundary cutting and chain cleanup but before notch/cut, anchors, and DPD retyping; if False, entire LAMMPS block is skipped
-    lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
-    lammps_min_criteria = "0.0 1e-8 10000 2000"  # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
-    lammps_min_thickness = None                  # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
+
+    # --- LAMMPS PREPROCESSING (optional) ---
+    # - General -
     lammps_command = "lmp"                       # LAMMPS executable command or full path (e.g., "lmp", "lmp_serial", "/usr/local/bin/lmp_mpi")
     lammps_potential_file = "silica.potential"  # path to a LAMMPS potential/interaction file (pair_style, pair_coeff, neigh_modify, etc.); if None, only potentials from the .data file header are used
     lammps_units = "metal"  # LAMMPS unit system; must match the units used in the input .data file (common: "lj", "real", "metal", "si")
-    lammps_pressure_bridge = True                # if True, applies constant pressure compensating per-atom forces to bridge-region atoms during minimization (pressure-to-force unit conversion is done automatically based on lammps_units)
+    lammps_pressure_bridge = True                # if True, applies constant pressure compensating per-atom forces to bridge-region atoms during minimization and equilibration (pressure-to-force unit conversion is done automatically based on lammps_units)
     lammps_pressure_target = 0.0  # target pressure in LAMMPS pressure units (e.g., atm for "real", bar for "metal", dimensionless for "lj"); only used when lammps_pressure_bridge is True
+
+    # - Minimization -
+    lammps_minimization = True                   # if True, runs a LAMMPS energy minimization after boundary cutting and chain cleanup but before notch/cut, anchors, and DPD retyping; if False, entire LAMMPS block is skipped
+    lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
+    lammps_min_criteria = "0.0 1e-8 100 200"     # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
+    lammps_min_thickness = 12                    # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
+
+    # - Equilibration (time integration) -
+    lammps_equilibration = True                  # if True, runs a LAMMPS time integration after (or instead of) minimization
+    lammps_equil_steps = 200                     # number of time steps to run for equilibration
+    lammps_equil_timestep = 1.0                  # timestep size in LAMMPS units
+    lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
+    lammps_equil_damp = 100.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
+    lammps_equil_thickness = 16                  # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
 
 
 

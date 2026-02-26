@@ -67,6 +67,12 @@ lammps_min_criteria = params.get('lammps_min_criteria', '0.0 1e-6 1000 20000')
 lammps_min_thickness = params.get('lammps_min_thickness', 'bridge')
 lammps_pressure_bridge = params.get('lammps_pressure_bridge', False)
 lammps_pressure_target = params.get('lammps_pressure_target', 1.0)
+lammps_equilibration = params.get('lammps_equilibration', False)
+lammps_equil_steps = params.get('lammps_equil_steps')
+lammps_equil_timestep = params.get('lammps_equil_timestep')
+lammps_equil_temp = params.get('lammps_equil_temp')
+lammps_equil_damp = params.get('lammps_equil_damp', 100)
+lammps_equil_thickness = params.get('lammps_equil_thickness', None)
 
 lammps_file = params['lammps_file']
 output_file = params['output_file']
@@ -861,7 +867,7 @@ def run_anchor_cut_process():
     script_dir = os.getcwd()
 
     # Early LAMMPS validation (before any data processing)
-    if lammps_minimization:
+    if lammps_minimization or lammps_equilibration:
         from create_lammps_preprocess import validate_lammps
         validate_lammps(lammps_command)
 
@@ -1060,9 +1066,9 @@ def run_anchor_cut_process():
                 print("  No molecules or fragments found below threshold.")
 
         # ==================================================================
-        # LAMMPS PREPROCESSING (optional energy minimization)
+        # LAMMPS PREPROCESSING (optional energy minimization and/or equilibration)
         # ==================================================================
-        if lammps_minimization:
+        if lammps_minimization or lammps_equilibration:
             from create_lammps_preprocess import run_lammps_preprocess
 
             print("\n" + "="*50)
@@ -1098,9 +1104,16 @@ def run_anchor_cut_process():
             lammps_params = {
                 'lammps_command': lammps_command,
                 'lammps_units': lammps_units,
+                'lammps_minimization': lammps_minimization,
                 'lammps_min_style': lammps_min_style,
                 'lammps_min_criteria': lammps_min_criteria,
                 'lammps_min_thickness': lammps_min_thickness,
+                'lammps_equilibration': lammps_equilibration,
+                'lammps_equil_steps': lammps_equil_steps,
+                'lammps_equil_timestep': lammps_equil_timestep,
+                'lammps_equil_temp': lammps_equil_temp,
+                'lammps_equil_damp': lammps_equil_damp,
+                'lammps_equil_thickness': lammps_equil_thickness,
                 'lammps_potential_file': lammps_potential_file,
                 'lammps_pressure_bridge': lammps_pressure_bridge,
                 'lammps_pressure_target': lammps_pressure_target,
@@ -1109,20 +1122,20 @@ def run_anchor_cut_process():
                 'bridge_thickness': bridge_thickness,
             }
 
-            # Run LAMMPS minimization
+            # Run LAMMPS preprocessing
             output_file_base = os.path.join(script_dir, output_file)
-            minimized_path = run_lammps_preprocess(lammps_params, intermediate_path, output_file_base)
+            processed_path = run_lammps_preprocess(lammps_params, intermediate_path, output_file_base)
 
-            # Re-parse the minimized .data file (updated coords + box dims)
-            minimized_parsed = _parse_lammps_data_simplified(minimized_path)
+            # Re-parse the processed .data file (updated coords + box dims)
+            processed_parsed = _parse_lammps_data_simplified(processed_path)
             
-            # Update current parsed_data with minimized results to avoid losing header info or other sections
-            parsed_data['atoms'] = minimized_parsed['atoms']
-            parsed_data['box_dims'] = minimized_parsed['box_dims']
-            parsed_data['box_bounds_lines'] = minimized_parsed['box_bounds_lines']
-            parsed_data['atom_style_info'] = minimized_parsed['atom_style_info']
+            # Update current parsed_data with processed results to avoid losing header info or other sections
+            parsed_data['atoms'] = processed_parsed['atoms']
+            parsed_data['box_dims'] = processed_parsed['box_dims']
+            parsed_data['box_bounds_lines'] = processed_parsed['box_bounds_lines']
+            parsed_data['atom_style_info'] = processed_parsed['atom_style_info']
             # Header counts for atoms might change if we added/removed, but here it matches the intermediate
-            parsed_data['header_counts']['atoms'] = minimized_parsed['header_counts'].get('atoms', len(parsed_data['atoms']))
+            parsed_data['header_counts']['atoms'] = processed_parsed['header_counts'].get('atoms', len(parsed_data['atoms']))
 
             overall_md_bounds = _calculate_overall_md_bounds(
                 parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)

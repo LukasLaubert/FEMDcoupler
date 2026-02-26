@@ -126,25 +126,29 @@ notch_depth = params['notch_depth']
 # Convert unicode from JSON to standard strings for Abaqus API
 output_file = params['output_file'].encode('utf-8') if sys.version_info[0] < 3 else params['output_file']
 
-# --- Flexible LAMMPS File Selection (Minimized vs. Original) ---
-if params.get('lammps_minimization', False):
-    # Determine the expected minimized file path
+# --- Flexible LAMMPS File Selection (Minimized vs. Equilibrated vs. Original) ---
+if params.get('lammps_equilibration', False) or params.get('lammps_minimization', False):
+    # Determine the expected processed file path
     output_file_base = os.path.splitext(output_file)[0]
-    minimized_data_path = output_file_base + "_bounTrunPostMin.data"
     
-    print("\nWaiting for minimized MD system results...")
+    if params.get('lammps_equilibration', False):
+        target_data_path = output_file_base + "_bounTrunEquil.data"
+    else:
+        target_data_path = output_file_base + "_bounTrunMin.data"
+    
+    print("\nWaiting for preprocessed MD system results...")
     wait_start = time.time()
-    while not os.path.exists(minimized_data_path):
+    while not os.path.exists(target_data_path):
         elapsed = int(time.time() - wait_start)
         dots = "." * ((elapsed % 3) + 1)
-        sys.stdout.write("\r  [Elapsed: {}s] Waiting for {} {:<3}".format(elapsed, os.path.basename(minimized_data_path), dots))
+        sys.stdout.write("\r  [Elapsed: {}s] Waiting for {} {:<3}".format(elapsed, os.path.basename(target_data_path), dots))
         sys.stdout.flush()
         time.sleep(1)
     
     total_wait = int(time.time() - wait_start)
-    sys.stdout.write("\r  [Elapsed: {}s] Found minimized MD system! Proceeding.                                 \n".format(total_wait))
+    sys.stdout.write("\r  [Elapsed: {}s] Found preprocessed MD system! Proceeding.                                 \n".format(total_wait))
     sys.stdout.flush()
-    lammps_file = minimized_data_path
+    lammps_file = target_data_path
 else:
     if params['lammps_file']:
         lammps_file = params['lammps_file'].encode('utf-8') if sys.version_info[0] < 3 else params['lammps_file']

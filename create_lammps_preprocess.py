@@ -216,9 +216,8 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
             lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
 
     lines.append("")
-    lines.append("# Energy minimization")
 
-    # Resolve mobile surface thickness
+    # Resolve mobile surface thickness for minimization
     surf_param = params.get('lammps_min_thickness', 'bridge')
     if surf_param == 'bridge':
         mobile_thickness = params['bridge_thickness']
@@ -227,49 +226,105 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
     else:
         mobile_thickness = None  # all atoms mobile
 
-    if mobile_thickness is not None:
-        dir_labels = ['x', 'y', 'z']
-        active_dirs = [i for i in range(3)
-                       if domain_min[i] is not None or domain_max[i] is not None]
-
-        if active_dirs:
+    def setup_freeze_interior(thickness, prefix):
+        if thickness is not None and active_dirs:
             # Build union of mobile (surface) regions, then freeze complement
             region_names = []
             for i in active_dirs:
                 d = dir_labels[i]
                 # Define boundary variables for LAMMPS
-                lines.append("variable {d}surf_lo equal {d}lo+{t}".format(d=d, t=mobile_thickness))
-                lines.append("variable {d}surf_hi equal {d}hi-{t}".format(d=d, t=mobile_thickness))
+                lines.append("variable {d}surf_{p}_lo equal {d}lo+{t}".format(d=d, p=prefix, t=thickness))
+                lines.append("variable {d}surf_{p}_hi equal {d}hi-{t}".format(d=d, p=prefix, t=thickness))
                 # lo surface slab
                 lo_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
-                lo_args[i * 2 + 1] = "${{{}surf_lo}}".format(d)
-                lines.append("region r_surf_{d}lo block {args} units box".format(
-                    d=d, args=" ".join(lo_args)))
-                region_names.append("r_surf_{d}lo".format(d=d))
+                lo_args[i * 2 + 1] = "${{{}surf_{}_lo}}".format(d, prefix)
+                lines.append("region r_surf_{p}_{d}lo block {args} units box".format(
+                    p=prefix, d=d, args=" ".join(lo_args)))
+                region_names.append("r_surf_{p}_{d}lo".format(p=prefix, d=d))
                 # hi surface slab
                 hi_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
-                hi_args[i * 2] = "${{{}surf_hi}}".format(d)
-                lines.append("region r_surf_{d}hi block {args} units box".format(
-                    d=d, args=" ".join(hi_args)))
-                region_names.append("r_surf_{d}hi".format(d=d))
+                hi_args[i * 2] = "${{{}surf_{}_hi}}".format(d, prefix)
+                lines.append("region r_surf_{p}_{d}hi block {args} units box".format(
+                    p=prefix, d=d, args=" ".join(hi_args)))
+                region_names.append("r_surf_{p}_{d}hi".format(p=prefix, d=d))
 
-            # Union region of all surface slabs
-            lines.append("region r_surf_all union {} {}".format(
-                len(region_names), " ".join(region_names)))
-            lines.append("group g_surf_all region r_surf_all")
-            lines.append("group g_interior subtract all g_surf_all")
-            lines.append("fix freeze_interior g_interior setforce 0.0 0.0 0.0")
-            lines.append("")
+            if region_names:
+                lines.append("region r_surf_{p}_all union {n} {rn}".format(
+                    p=prefix, n=len(region_names), rn=" ".join(region_names)))
+                lines.append("group g_surf_{p}_all region r_surf_{p}_all".format(p=prefix))
+                lines.append("group g_interior_{p} subtract all g_surf_{p}_all".format(p=prefix))
+                lines.append("fix freeze_interior_{p} g_interior_{p} setforce 0.0 0.0 0.0".format(p=prefix))
+                lines.append("")
+                return True
+        return False
 
-    lines.append("thermo 10")
-    lines.append("min_style {}".format(min_style))
-    lines.append("minimize {}".format(min_criteria))
+    if params.get('lammps_minimization', False):
+        lines.append("")
+        lines.append("# Energy minimization")
+        has_freeze_min = setup_freeze_interior(mobile_thickness, "min")
 
-    if mobile_thickness is not None and active_dirs:
-        lines.append("unfix freeze_interior")
+        lines.append("thermo 10")
+        lines.append("min_style {}".format(min_style))
+        lines.append("minimize {}".format(min_criteria))
 
-    lines.append("")
-    lines.append("# Write minimized system")
+        if has_freeze_min:
+            lines.append("unfix freeze_interior_min")
+            
+        lines.append("")
+
+    if params.get('lammps_equilibration', False):
+        lines.append("")
+        lines.append("# Time Integration (Equilibration)")
+        
+        # Unfix previous constant minimization pressure forces, apply dynamic block
+        if pressure_bridge:
+            lines.append("# Switch pressure compensation to dynamic variable evaluation for integration")
+            for i in active_dirs:
+                d = dir_labels[i]
+                lines.append("unfix fix_press_{d}lo".format(d=d))
+                lines.append("unfix fix_press_{d}hi".format(d=d))
+                lines.append("fix fix_integ_press_{d}lo g_bridge_{d}lo addforce v_force_press_{d}lo 0.0 0.0".format(d=d))
+                lines.append("fix fix_integ_press_{d}hi g_bridge_{d}hi addforce v_force_press_{d}hi 0.0 0.0".format(d=d))
+                
+        # Resolve mobile surface thickness for equilibration
+        equil_surf_param = params.get('lammps_equil_thickness', 'bridge')
+        if equil_surf_param == 'bridge':
+            equil_mobile_thickness = params['bridge_thickness']
+        elif isinstance(equil_surf_param, (int, float)):
+            equil_mobile_thickness = float(equil_surf_param)
+        else:
+            equil_mobile_thickness = None  # all atoms mobile
+
+        has_freeze_equil = setup_freeze_interior(equil_mobile_thickness, "equil")
+        
+        # Setup velocity and integration
+        equil_temp = params.get('lammps_equil_temp', 300.0)
+        equil_damp = params.get('lammps_equil_damp', 100.0)
+        equil_dt = params.get('lammps_equil_timestep', 1.0)
+        equil_steps = int(params.get('lammps_equil_steps', 10000))
+        
+        lines.append("reset_timestep 0")
+        lines.append("timestep {}".format(equil_dt))
+        
+        if has_freeze_equil:
+            lines.append("velocity g_surf_equil_all create {T} 87287 dist gaussian loop geom".format(T=equil_temp))
+            lines.append("fix f_nvt g_surf_equil_all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
+        else:
+            lines.append("velocity all create {T} 87287 dist gaussian loop geom".format(T=equil_temp))
+            lines.append("fix f_nvt all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
+            
+        lines.append("thermo 100")
+        lines.append("run {}".format(equil_steps))
+        
+        if has_freeze_equil:
+            lines.append("unfix f_nvt")
+            lines.append("unfix freeze_interior_equil")
+        else:
+            lines.append("unfix f_nvt")
+            
+        lines.append("")
+
+    lines.append("# Write system")
     lines.append("write_data {} nocoeff".format(output_path_lmp))
     lines.append("")
 
@@ -281,7 +336,7 @@ def _generate_lammps_script(params, intermediate_data_path, output_data_path):
 # ==============================================================================
 def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
     """
-    Runs the LAMMPS preprocessing (energy minimization with optional bridge
+    Runs the LAMMPS preprocessing (energy minimization and/or equilibration with optional bridge
     pressure compensation).
 
     Args:
@@ -289,18 +344,23 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
         intermediate_data_path: path to the intermediate .data file
             (after boundary cutting and chain cleanup)
         output_file_base: base output file path (without extension),
-            used to derive the minimized .data filename and script name
+            used to derive the processed .data filename and script name
 
     Returns:
-        Path to the minimized .data file.
+        Path to the processed .data file.
     """
     lammps_command = params['lammps_command']
-    minimized_data_path = output_file_base + "_bounTrunPostMin.data"
+    
+    if params.get('lammps_equilibration', False):
+        processed_data_path = output_file_base + "_bounTrunEquil.data"
+    else:
+        processed_data_path = output_file_base + "_bounTrunMin.data"
+        
     script_path = output_file_base + "_preprocess.in"
 
     # Generate LAMMPS input script
     script_content = _generate_lammps_script(
-        params, intermediate_data_path, minimized_data_path
+        params, intermediate_data_path, processed_data_path
     )
 
     # Write input script
@@ -313,29 +373,29 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
     print("LAMMPS input script written to: {}".format(script_path))
 
     # Execute LAMMPS
-    print("Running LAMMPS minimization...")
+    print("Running LAMMPS preprocessing...")
     try:
         subprocess.check_call(
             [lammps_command, "-in", script_path, "-log", "none"],
             cwd=os.path.dirname(intermediate_data_path) or "."
         )
     except subprocess.CalledProcessError as e:
-        raise RuntimeError("LAMMPS minimization failed (exit code {}). Check terminal output above.".format(e.returncode))
+        raise RuntimeError("LAMMPS preprocessing failed (exit code {}). Check terminal output above.".format(e.returncode))
     except FileNotFoundError:
         raise RuntimeError(
             "LAMMPS command '{}' not found during execution.".format(lammps_command)
         )
 
     # Verify output exists
-    if not os.path.isfile(minimized_data_path):
+    if not os.path.isfile(processed_data_path):
         raise RuntimeError(
-            "LAMMPS minimization completed but output file not found: {}".format(
-                minimized_data_path
+            "LAMMPS preprocessing completed but output file not found: {}".format(
+                processed_data_path
             )
         )
 
-    print("LAMMPS minimization complete. Output: {}".format(minimized_data_path))
-    return minimized_data_path
+    print("LAMMPS preprocessing complete. Output: {}".format(processed_data_path))
+    return processed_data_path
 
 
 # ==============================================================================

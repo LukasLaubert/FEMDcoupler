@@ -437,7 +437,8 @@ if __name__ == "__main__":
                     output_base + "_FEMD_merged.data",
                     output_base + ".cae", # Abaqus project file
                     output_base + "_bounTrunOnly.data",
-                    output_base + "_bounTrunPostMin.data",
+                    output_base + "_bounTrunMin.data",
+                    output_base + "_bounTrunEquil.data",
                     output_base + "_preprocess.in"
                 ]
                 
