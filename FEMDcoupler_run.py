@@ -1,0 +1,144 @@
+import sys
+import os
+import glob
+import json
+import subprocess
+import time
+
+def execute_fe_worker(json_file):
+    with open(json_file, 'r') as f:
+        params = json.load(f)
+    skip_gui = params.get('skip_abaqus_GUI', False)
+    abaqus_mode = "noGUI" if skip_gui else "script"
+
+    try:
+        print("[FE] Starting mesh creation...")
+        if os.name == 'nt':
+            r1 = subprocess.call('abaqus cae {}=create_part_mesh.py -- "{}"'.format(abaqus_mode, json_file), shell=True)
+        else:
+            r1 = subprocess.call(['abaqus', 'cae', '{}=create_part_mesh.py'.format(abaqus_mode), '--', json_file])
+        if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
+
+        print("\n[FE] Adjusting periodicity...")
+        r2 = subprocess.call([sys.executable, "create_periodicity_mesh.py", json_file])
+        if r2 != 0: raise RuntimeError("Periodicity adjustment failed with code {}.".format(r2))
+
+        print("\n[FE] Merging FE/MD system...")
+        r3 = subprocess.call([sys.executable, "create_merge_FEMD_data_inp.py", json_file])
+        if r3 != 0: raise RuntimeError("Merging failed with code {}.".format(r3))
+        
+        print("\n[FE] All jobs finished successfully for this configuration.")
+    except Exception as e:
+        print("\n" + "!"*70)
+        print("  [FE] ERROR: {}".format(e))
+        print("!"*70 + "\n")
+        try:
+            if sys.version_info[0] < 3:
+                raw_input("Press Enter to close this window...")
+            else:
+                input("Press Enter to close this window...")
+        except:
+            pass
+        sys.exit(1)
+
+def generate_json_configs():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import FEMDcoupler_params
+    Config = FEMDcoupler_params.ParamConfig
+    
+    # 1. Expand lammps_files
+    l_val = getattr(Config, 'lammps_file', None)
+    lammps_list = []
+    if l_val is None or (isinstance(l_val, str) and l_val.lower() == "none"):
+        all_data = glob.glob("*.data")
+        lammps_list = sorted(all_data) if all_data else []
+    elif isinstance(l_val, list):
+        for item in l_val:
+            if "*" in item or "?" in item:
+                lammps_list.extend(sorted(glob.glob(item)))
+            else:
+                lammps_list.append(item)
+    else:
+        if "*" in l_val or "?" in l_val:
+            lammps_list.extend(sorted(glob.glob(l_val)))
+        else:
+            lammps_list.append(l_val)
+            
+    # 2. Expand output_files
+    o_val = getattr(Config, 'output_file', "default_output")
+    out_list = []
+    if isinstance(o_val, list):
+        out_list = o_val
+    else:
+        out_list = [o_val]
+        
+    if len(lammps_list) != len(out_list):
+        sys.stderr.write("Error: Number of matched lammps_files ({}) does not match number of output_files ({}).\n".format(len(lammps_list), len(out_list)))
+        sys.exit(1)
+        
+    json_files = []
+    for i in range(len(lammps_list)):
+        params_dict = {
+            key: value for key, value in vars(Config).items()
+            if not key.startswith('__')
+        }
+        
+        # Override with specific file for this iteration
+        params_dict['lammps_file'] = lammps_list[i]
+        params_dict['output_file'] = out_list[i]
+        
+        out_dir = os.path.dirname(out_list[i])
+        if out_dir and not os.path.exists(out_dir):
+            os.makedirs(out_dir)
+            
+        json_filename = "{}.json".format(out_list[i])
+        with open(json_filename, 'w') as f:
+            json.dump(params_dict, f, indent=4)
+        json_files.append(os.path.abspath(json_filename))
+        
+    return json_files
+
+def main():
+    if len(sys.argv) > 1:
+        if sys.argv[1] == '--fe_worker':
+            execute_fe_worker(sys.argv[2])
+            return
+
+    # 1. Load config and generate a JSON file for every input/output pair
+    try:
+        json_files = generate_json_configs()
+    except Exception as e:
+        sys.stderr.write("Error reading parameters: {}\n".format(e))
+        sys.exit(1)
+
+    json_files = sorted(list(set(json_files)))
+    if not json_files:
+        print("No valid JSON configuration files found. Execution aborted.")
+        sys.exit(1)
+        
+    print("Found {} pair(s). Spawning {} consoles (1 FE and 1 MD per pair)...".format(len(json_files), len(json_files)*2))
+    
+    # 2. For each pair, spawn exactly one MD console and one FE console
+    for jfile in json_files:
+        base = os.path.basename(jfile)
+        
+        if os.name == 'nt':
+            # Windows: use start to independently open native processes
+            md_cmd = 'start "MD Processing ({})" "{}" create_anchors_cut_notch.py "{}"'.format(base, sys.executable, jfile)
+            subprocess.Popen(md_cmd, shell=True)
+            
+            fe_cmd = 'start "FE Processing ({})" "{}" FEMDcoupler_run.py --fe_worker "{}"'.format(base, sys.executable, jfile)
+            subprocess.Popen(fe_cmd, shell=True)
+            
+        else:
+            # Linux: use x-terminal-emulator
+            md_cmd = 'x-terminal-emulator -e "{}" create_anchors_cut_notch.py "{}" &'.format(sys.executable, jfile)
+            subprocess.Popen(md_cmd, shell=True)
+            
+            fe_cmd = 'x-terminal-emulator -e "{}" FEMDcoupler_run.py --fe_worker "{}" &'.format(sys.executable, jfile)
+            subprocess.Popen(fe_cmd, shell=True)
+            
+    print("All worker consoles have been successfully dispatched. This central orchestrator will now exit.")
+
+if __name__ == '__main__':
+    main()

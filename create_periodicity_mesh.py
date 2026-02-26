@@ -27,7 +27,11 @@ class Tee(object):
         sys.stdout = self.stdout
         self.file.close()
     def write(self, data):
-        self.file.write(data)
+        # Skip logging intermediate terminal-only status updates (using \r) but keep them if they represent a final state ending in \n
+        if '\r' in data and '\n' not in data:
+            pass
+        else:
+            self.file.write(data)
         self.stdout.write(data)
     def flush(self):
         self.file.flush()
@@ -531,9 +535,6 @@ def write_output_file(file_structure, nodes_dict, node_formats, output_file):
 
 def main():
     """Main function to execute the periodicity mesh creation process."""
-    print("="*60)
-    print("PERIODICITY MESH CREATION")
-    print("="*60)
     
     # Parse parameters
     params = parse_parameters()
@@ -573,9 +574,9 @@ def main():
     total_adjustments = 0
     
     for direction in processing_directions:
-        print(f"\n{'='*40}")
+        print(f"\n{'-'*40}")
         print(f"Direction {direction} ({['X', 'Y', 'Z'][direction-1]})")
-        print(f"{'='*40}")
+        print(f"{'-'*40}")
         
         # Group nodes with adaptive tolerance
         print("Adaptive tolerance search:")
@@ -594,18 +595,18 @@ def main():
     # Write output file
     output_file = inp_file # Overwrite the input file
     
-    print(f"\n{'='*60}")
+    print(f"\n{'-'*60}")
     print(f"Writing output to overwrite: {output_file}")
     write_output_file(file_structure, updated_nodes, node_formats, output_file)
     
     # Summary
-    print(f"\n{'='*60}")
-    print("SUMMARY")
-    print(f"{('='*60)}")
-    print(f"Total nodes: {len(nodes_dict)}")
-    print(f"Total adjustments: {total_adjustments}")
-    print(f"Output file: {output_file}")
-    print("="*60)
+    print(f"\n{'-'*60}")
+    print("  SUMMARY")
+    print(f"{'-'*60}")
+    print(f"  Total nodes: {len(nodes_dict)}")
+    print(f"  Total adjustments: {total_adjustments}")
+    print(f"  Output file: {output_file}")
+    print("-"*60)
 
 if __name__ == "__main__":
     try:
@@ -627,7 +628,11 @@ if __name__ == "__main__":
     except:
         pass
 
-    print("\nCleaning up temporary Abaqus files...\n")
+    # Log a separator and header for the periodicity phase
+    print("\n" + "="*70)
+    print("  FE Periodicity Adjustment for {}".format(os.path.basename(config_file_init)))
+    print("="*70)
+    print("Cleaning up temporary Abaqus files...\n")
     params = parse_parameters()
     output_dir = os.path.dirname(params.get('output_file', ''))
 

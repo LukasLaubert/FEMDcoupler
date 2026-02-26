@@ -41,7 +41,11 @@ class Tee(object):
         sys.stdout = self.stdout
         self.file.close()
     def write(self, data):
-        self.file.write(data)
+        # Skip logging intermediate terminal-only status updates (using \r) but keep them if they represent a final state ending in \n
+        if '\r' in data and '\n' not in data:
+            pass
+        else:
+            self.file.write(data)
         self.stdout.write(data)
     def flush(self):
         self.file.flush()
@@ -67,15 +71,20 @@ if config_filename is None:
 
 if config_filename:
     with open(config_filename, 'r') as f:
-        params = json.load(f)
+        params_log = json.load(f)
     
-    output_file_val = params.get('output_file')
-    if output_file_val and params.get('generate_logs', False):
+    output_file_val = params_log.get('output_file')
+    if output_file_val and params_log.get('generate_logs', False):
         if sys.version_info[0] < 3:
             log_filename = output_file_val.encode('utf-8') + "_genFE.log"
         else:
             log_filename = output_file_val + "_genFE.log"
-        sys.stdout = Tee(log_filename, "w", params.get('skip_abaqus_GUI', False))
+        sys.stdout = Tee(log_filename, "w", params_log.get('skip_abaqus_GUI', False))
+
+# Log the header so it's captured in the file
+print("======================================================================")
+print("  FE Mesh Creation for {}".format(os.path.basename(config_filename)))
+print("======================================================================")
 
 # Re-read or use existing params for the rest of the script
 if config_filename is None:
@@ -143,7 +152,7 @@ if do_pre or do_post or do_equil:
     elif do_pre:
         target_data_path = output_file_base + "_1bounTrunPreMin.data"
     
-    print("\nWaiting for preprocessed MD system results...")
+    print("Waiting for preprocessed MD system results...")
     wait_start = time.time()
     while not os.path.exists(target_data_path):
         elapsed = int(time.time() - wait_start)
@@ -1005,7 +1014,6 @@ def del_empty_models():
 # Main mesh generation execution logic
 # ==============================================================================
 def run_meshing_process():
-    print("="*70); print(" LAMMPS Box Meshing Script ".center(70, "=")); print("="*70)
     myModel = None; myPart = None
 
     script_dir = os.getcwd()

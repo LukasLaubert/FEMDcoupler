@@ -63,7 +63,8 @@ def validate_lammps(lammps_command):
             # Try to extract version from the first line of stdout
             stdout_text = result.stdout.decode("utf-8", errors="replace")
             first_line = stdout_text.strip().split("\n")[0] if stdout_text.strip() else ""
-            print("LAMMPS validation successful: {}".format(first_line))
+            sys.stdout.write("LAMMPS validation successful: {}\n".format(first_line))
+            sys.stdout.flush()
             return True
         else:
             raise RuntimeError(
@@ -135,9 +136,7 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     post_path_lmp = base_lmp + "_3bounTrunPostMin.data"
 
     lines = []
-    lines.append("# ==========================================================")
-    lines.append("# FEMDcoupler: LAMMPS Preprocessing (Minimization/Equil)")
-    lines.append("# ==========================================================")
+    lines.append("# === FEMDcoupler: LAMMPS Preprocessing (Minimization/Equil) ===")
     lines.append("")
     lines.append("# Basic settings")
     lines.append("units {}".format(units))
@@ -426,13 +425,42 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
 
     # Execute LAMMPS
     print("Running LAMMPS preprocessing...")
+    log_file_tmp = script_path + ".lammpslog"
     try:
-        subprocess.check_call(
-            [lammps_command, "-in", script_path, "-log", "none"],
-            cwd=os.path.dirname(intermediate_data_path) or "."
+        # Use Popen to read output in real-time and pass it through our Tee logger
+        process = subprocess.Popen(
+            [lammps_command, "-in", script_path, "-log", log_file_tmp],
+            cwd=os.path.dirname(intermediate_data_path) or ".",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            universal_newlines=True
         )
+        print("-"*35 + " LAMMPS OUTPUT START " + "-"*35)
+        
+        # Read and print output in real-time
+        for line in iter(process.stdout.readline, ""):
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        
+        process.stdout.close()
+        return_code = process.wait()
+        
+        if return_code != 0:
+            raise subprocess.CalledProcessError(return_code, [lammps_command, "-in", script_path])
+            
+        sys.stdout.write("-"*35 + " LAMMPS OUTPUT END " + "-"*35 + "\n\n")
+        sys.stdout.flush()
+        
+        # Clean up the temporary log if desired, though we've captured the output
+        try:
+            if os.path.exists(log_file_tmp):
+                os.remove(log_file_tmp)
+        except:
+            pass
+
     except subprocess.CalledProcessError as e:
-        raise RuntimeError("LAMMPS preprocessing failed (exit code {}). Check terminal output above.".format(e.returncode))
+        # Output has already been printed in real-time through the loop above
+        raise RuntimeError("LAMMPS preprocessing failed (exit code {}).".format(e.returncode))
     except FileNotFoundError:
         raise RuntimeError(
             "LAMMPS command '{}' not found during execution.".format(lammps_command)

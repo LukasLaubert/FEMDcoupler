@@ -8,8 +8,8 @@ class ParamConfig:
     # BD: Bridging Domain      -> The transition/overlap region between FE and MD
     
     # --- PATH & FILE HANDLING ----
-    lammps_file = "../equilSystems/silica_quench026_100x100x50_5.data"  # specify a file name with (optional) a path; if "None" (without ""), uses first file with ".data" extension in current path
-    output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path
+    lammps_file = "../equilSystems/silica_quench026_100x100x50_5.data"  # specify a file name with (optional) a path; if "None" (without ""), uses first file with ".data" extension in current path. Also supports lists ["sys1.data", "sys2.data"] or wildcards "sys*.data" for parallel execution of multiple data files.
+    output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
     generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
     extra_setup_folder = True       # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
     skip_abaqus_GUI = True          # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
@@ -81,12 +81,12 @@ class ParamConfig:
     # - Minimization -
     lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), True (legacy, maps to "pre"), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion.
     lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
-    lammps_min_criteria = "0.0 1e-8 100 200"     # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
+    lammps_min_criteria = "0.0 1e-8 200 200"     # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
     lammps_min_thickness = "bridge"              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
     lammps_equilibration = True                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
-    lammps_equil_steps = 200                     # number of time steps to run for equilibration
+    lammps_equil_steps = 100                     # number of time steps to run for equilibration
     lammps_equil_timestep = 1.0                  # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
     lammps_equil_damp = 500.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)

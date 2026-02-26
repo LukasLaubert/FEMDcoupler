@@ -19,7 +19,11 @@ class Tee(object):
         sys.stdout = self.stdout
         self.file.close()
     def write(self, data):
-        self.file.write(data)
+        # Skip logging intermediate terminal-only status updates (using \r) but keep them if they represent a final state ending in \n
+        if '\r' in data and '\n' not in data:
+            pass
+        else:
+            self.file.write(data)
         self.stdout.write(data)
     def flush(self):
         self.file.flush()
@@ -292,7 +296,6 @@ def _write_modified_lammps_file(output_filepath, data, new_atoms, new_bonds, new
 
 # --- Main Function ---
 def run_femd_merger():
-    print("="*70 + "\n" + " FEMD Grid/Particle Merger Initialized ".center(70) + "\n" + "="*70)
     try:
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
@@ -300,7 +303,7 @@ def run_femd_merger():
             datafile_path = os.path.splitext(params['output_file'])[0] + '.data'
             inpfile_path = os.path.splitext(params['output_file'])[0] + '.inp'
 
-            print("\nWaiting for required files to merge: ")
+            print("Waiting for required files to merge: ")
             print("  - MD Data: {}".format(datafile_path))
             print("  - FE Mesh: {}".format(inpfile_path))
             
@@ -404,7 +407,11 @@ if __name__ == "__main__":
                         sys.stdout = Tee(output_file_init + "_genFE.log", "a")
     except:
         pass
-        
+
+    # Log a separator and header for the merging phase
+    print("\n" + "="*70)
+    print("  FE/MD Merging Phase for {}".format(os.path.basename(config_file_init)))
+    print("="*70)
     run_femd_merger()
 
     # --- Extra Setup Folder Handling ---
@@ -450,11 +457,18 @@ if __name__ == "__main__":
 
                 for fpath in files_to_move:
                     if fpath and os.path.exists(fpath):
-                        try:
-                            # Use shutil.move to handle cross-device moves if necessary
-                            shutil.move(fpath, os.path.join(setup_dir, os.path.basename(fpath)))
-                        except Exception as e:
-                            print("  Warning: Could not move {}: {}".format(fpath, e))
+                        moved = False
+                        last_error = None
+                        for attempt in range(10):
+                            try:
+                                shutil.move(fpath, os.path.join(setup_dir, os.path.basename(fpath)))
+                                moved = True
+                                break
+                            except Exception as e:
+                                last_error = e
+                                time.sleep(0.5)
+                        if not moved:
+                            print("  Warning: Could not move {}: {}".format(fpath, last_error))
 
                 print("Setup files moved successfully.")
     except Exception as e:

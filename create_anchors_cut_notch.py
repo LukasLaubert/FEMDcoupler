@@ -89,7 +89,11 @@ class Tee(object):
         sys.stdout = self.stdout
         self.file.close()
     def write(self, data):
-        self.file.write(data)
+        # Skip logging intermediate terminal-only status updates (using \r) but keep them if they represent a final state ending in \n
+        if '\r' in data and '\n' not in data:
+            pass
+        else:
+            self.file.write(data)
         self.stdout.write(data)
     def flush(self):
         self.file.flush()
@@ -103,6 +107,10 @@ if generate_logs:
         os.makedirs(log_dir)
     sys.stdout = Tee(log_filename, "w")
 
+# Log the header so it's captured in the file
+print("======================================================================")
+print("  MD Data Modification for {}".format(os.path.basename(config_filename)))
+print("======================================================================")
 
 # ==============================================================================
 # find_lammps_data_file
@@ -863,14 +871,13 @@ def _calculate_region_volumes(box_dims, bridge_thick, active_sides_map):
 # ==============================================================================
 def run_anchor_cut_process():
     global domain_min_coords, domain_max_coords # Allow modification of globals
-    print("="*70); print(" LAMMPS Data Modification Script ".center(70, "=")); print("="*70)
     script_dir = os.getcwd()
-
-    # Early LAMMPS validation (before any data processing)
+    
+    # Early LAMMPS validation
     if lammps_minimization or lammps_equilibration:
         from create_lammps_preprocess import validate_lammps
         validate_lammps(lammps_command)
-
+        sys.stdout.flush()
     try:
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
         parsed_data = _parse_lammps_data_simplified(input_file)
@@ -1072,7 +1079,7 @@ def run_anchor_cut_process():
             from create_lammps_preprocess import run_lammps_preprocess
 
             print("\n" + "="*50)
-            print(" LAMMPS PREPROCESSING ".center(50, "="))
+            print("  LAMMPS PREPROCESSING")
             print("="*50)
 
             # Define the path for the _0bounTrunOnly file
@@ -1140,8 +1147,8 @@ def run_anchor_cut_process():
             overall_md_bounds = _calculate_overall_md_bounds(
                 parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)
 
-            print("Box dimensions and atom coordinates updated from minimized system.")
-            print("="*50 + "\n")
+            print("Box dimensions and atom coordinates updated from: {}".format(os.path.basename(processed_path)))
+            print("-"*50 + "\n")
 
         # ==================================================================
         # PHASE 2: Notch/Cut atom removal (uses post-minimization box dims)
@@ -1582,21 +1589,26 @@ def run_anchor_cut_process():
     except Exception as e:
         print("Error during MD data modification: {}".format(e))
         traceback.print_exc()
+        sys.exit(1)
     finally:
         print("="*70)
         # Restore original stdout to stop logging the input prompt
         if hasattr(sys.stdout, 'file'): # Check if it is a Tee object
-             # Get the original stdout from the Tee object if possible, 
-             # or implicitly let the interpreter cleanup.
-             # Better: explicitly close the file and restore.
              tee_obj = sys.stdout
              sys.stdout = tee_obj.stdout
              tee_obj.file.close()
         
-        input("Process complete. Press Enter to close this window...")
+        if sys.exc_info()[0] is not None:
+            try:
+                if sys.version_info[0] < 3:
+                    raw_input("Process ended with errors. Press Enter to close this window...")
+                else:
+                    input("Process ended with errors. Press Enter to close this window...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        else:
+            # On success, close automatically without waiting
+            sys.exit(0)
 
-# ==============================================================================
-# Main execution
-# ==============================================================================
 if __name__ == "__main__":
     run_anchor_cut_process()
