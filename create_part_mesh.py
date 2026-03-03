@@ -24,6 +24,7 @@ import math
 import traceback
 import sys
 import json
+import re
 
 if sys.version_info[0] < 3:
     range = xrange
@@ -1033,7 +1034,18 @@ def run_meshing_process():
             print("Changing Abaqus working directory to: {}".format(output_dir))
             os.chdir(output_dir)
 
-        model_name, part_name, job_name, abq_step_name = base_name_for_objects, base_name_for_objects, base_name_for_objects, base_name_for_objects
+        # Sanitize internal object names (Model, Part, Step) according to Abaqus rules:
+        # 1. Replace all non-alphanumeric/non-underscore characters with underscores
+        # 2. Truncate to 38 characters
+        # 3. Forbidden starts/ends: cannot start or end with a digit, space, or underscore
+        clean_name = re.sub(r'[^a-zA-Z0-9_]', '_', base_name_for_objects)[:38]
+        safe_name = clean_name.strip('0123456789_ ')
+        
+        # Fallback if the name becomes empty or invalid
+        if not safe_name: safe_name = "Model"
+        
+        model_name = part_name = abq_step_name = safe_name
+        job_name = base_name_for_objects
         
         if model_name not in mdb.models: myModel = mdb.Model(name=model_name)
         else:
@@ -1068,7 +1080,7 @@ def run_meshing_process():
 
             if myPart.elements :
                 myAssembly = myModel.rootAssembly
-                instance_name = part_name + '-1'
+                instance_name = (part_name + '-1')[:38]
                 if instance_name in myAssembly.instances: del myAssembly.instances[instance_name]
                 myAssembly.regenerate()
                 inst = myAssembly.Instance(name=instance_name, part=myPart, dependent=ON)

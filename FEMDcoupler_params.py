@@ -72,25 +72,42 @@ class ParamConfig:
 
     # --- LAMMPS PREPROCESSING (optional) ---
     # - General -
-    lammps_command = "lmp"                       # LAMMPS executable command or full path (e.g., "lmp", "lmp_serial", "/usr/local/bin/lmp_mpi")
     lammps_potential_file = "silica.potential"  # path to a LAMMPS potential/interaction file (pair_style, pair_coeff, neigh_modify, etc.); if None, only potentials from the .data file header are used
     lammps_units = "metal"  # LAMMPS unit system; must match the units used in the input .data file (common: "lj", "real", "metal", "si")
     lammps_pressure_bridge = True                # if True, applies constant pressure compensating per-atom forces to bridge-region atoms during minimization and equilibration (pressure-to-force unit conversion is done automatically based on lammps_units)
     lammps_pressure_target = 0.0  # target pressure in LAMMPS pressure units (e.g., atm for "real", bar for "metal", dimensionless for "lj"); only used when lammps_pressure_bridge is True
 
     # - Minimization -
-    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), True (legacy, maps to "pre"), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion.
+    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion.
     lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
-    lammps_min_criteria = "0.0 1e-8 200 200"     # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
+    lammps_min_criteria = "0.0 1e-8 200 2000"    # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
     lammps_min_thickness = "bridge"              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
     lammps_equilibration = True                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
-    lammps_equil_steps = 100                     # number of time steps to run for equilibration
+    lammps_equil_steps = 500                     # number of time steps to run for equilibration
     lammps_equil_timestep = 1.0                  # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
     lammps_equil_damp = 500.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
     lammps_equil_thickness = None                # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
+
+    # -- LAMMPS EXECUTION SETTINGS --
+    lammps_execution_mode = "slurm"              # execution mode for LAMMPS preprocessing: "local" starts LAMMPS directly; "slurm" creates an execution directory with a job script for semi-automatic cluster submission
+    lammps_local_command = "lmp"                 # Local Execution: LAMMPS executable command or full path (e.g., "lmp", "lmp_serial", "/usr/local/bin/lmp_mpi")
+    lammps_cluster_srun_cmd = "srun"             # Cluster Execution: the command to execute lammps in slurm (e.g. srun, mpirun)
+    lammps_cluster_lammps_cmd = "lmp"            # Cluster Execution: the lammps executable to call on the cluster
+    lammps_cluster_header = """#!/bin/bash -l
+#SBATCH --job-name=FEMDcouplerJob_%j
+#SBATCH --partition=singlenode
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=72
+#SBATCH --cpus-per-task=1
+#SBATCH --time=00:30:00
+#SBATCH --export=NONE
+#SBATCH --output=job_%j.log
+#SBATCH --error=Job_%j.err
+unset SLURM_EXPORT_ENV
+module load lammps/20221222-intel-impi-mkl"""
 
 
 

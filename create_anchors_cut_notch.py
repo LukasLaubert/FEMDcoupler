@@ -59,7 +59,7 @@ notch_depth = params['notch_depth']
 
 # LAMMPS preprocessing parameters (all optional, defaults ensure backward compatibility)
 lammps_minimization = params.get('lammps_minimization', False)
-lammps_command = params.get('lammps_command', 'lmp')
+lammps_local_command = params.get('lammps_local_command', 'lmp')
 lammps_potential_file = params.get('lammps_potential_file')
 lammps_units = params.get('lammps_units', 'lj')
 lammps_min_style = params.get('lammps_min_style', 'fire')
@@ -874,9 +874,9 @@ def run_anchor_cut_process():
     script_dir = os.getcwd()
     
     # Early LAMMPS validation
-    if lammps_minimization or lammps_equilibration:
+    if (lammps_minimization or lammps_equilibration) and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
         from create_lammps_preprocess import validate_lammps
-        validate_lammps(lammps_command)
+        validate_lammps(lammps_local_command)
         sys.stdout.flush()
     try:
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
@@ -1109,7 +1109,8 @@ def run_anchor_cut_process():
 
             # Build params dict for the preprocessing module
             lammps_params = {
-                'lammps_command': lammps_command,
+                'lammps_local_command': lammps_local_command,
+                'lammps_execution_mode': params.get('lammps_execution_mode', 'local'),
                 'lammps_units': lammps_units,
                 'lammps_minimization': lammps_minimization,
                 'lammps_min_style': lammps_min_style,
@@ -1127,6 +1128,9 @@ def run_anchor_cut_process():
                 'domain_min_coords': domain_min_coords,
                 'domain_max_coords': domain_max_coords,
                 'bridge_thickness': bridge_thickness,
+                'lammps_cluster_srun_cmd': params.get('lammps_cluster_srun_cmd', 'srun'),
+                'lammps_cluster_lammps_cmd': params.get('lammps_cluster_lammps_cmd', 'lmp'),
+                'lammps_cluster_header': params.get('lammps_cluster_header')
             }
 
             # Run LAMMPS preprocessing
