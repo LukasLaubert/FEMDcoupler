@@ -94,7 +94,9 @@ class Tee(object):
             pass
         else:
             self.file.write(data)
+            self.file.flush()
         self.stdout.write(data)
+        self.stdout.flush()
     def flush(self):
         self.file.flush()
         self.stdout.flush()

@@ -12,11 +12,16 @@ def execute_fe_worker(json_file):
     abaqus_mode = "noGUI" if skip_gui else "script"
 
     try:
+        # Resolve config and script to absolute paths for directory-agnostic execution
+        json_abs = os.path.abspath(json_file)
+        script_abs = os.path.abspath("create_part_mesh.py")
+        output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
+
         print("[FE] Starting mesh creation...")
         if os.name == 'nt':
-            r1 = subprocess.call('abaqus cae {}=create_part_mesh.py -- "{}"'.format(abaqus_mode, json_file), shell=True)
+            r1 = subprocess.call('abaqus cae {name}={script} -- "{json}"'.format(name=abaqus_mode, script=script_abs, json=json_abs), cwd=output_dir, shell=True)
         else:
-            r1 = subprocess.call(['abaqus', 'cae', '{}=create_part_mesh.py'.format(abaqus_mode), '--', json_file])
+            r1 = subprocess.call(['abaqus', 'cae', '{}={}'.format(abaqus_mode, script_abs), '--', json_abs], cwd=output_dir)
         if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
 
         print("\n[FE] Adjusting periodicity...")
@@ -83,15 +88,18 @@ def generate_json_configs():
             if not key.startswith('__')
         }
         
-        # Override with specific file for this iteration
-        params_dict['lammps_file'] = lammps_list[i]
-        params_dict['output_file'] = out_list[i]
+        # Resolve paths to absolute to ensure workers are directory-agnostic
+        abs_lammps = os.path.abspath(lammps_list[i]).replace('\\', '/')
+        abs_output = os.path.abspath(out_list[i]).replace('\\', '/')
         
-        out_dir = os.path.dirname(out_list[i])
+        params_dict['lammps_file'] = abs_lammps
+        params_dict['output_file'] = abs_output
+        
+        out_dir = os.path.dirname(abs_output)
         if out_dir and not os.path.exists(out_dir):
             os.makedirs(out_dir)
             
-        json_filename = "{}.json".format(out_list[i])
+        json_filename = "{}.json".format(abs_output)
         with open(json_filename, 'w') as f:
             json.dump(params_dict, f, indent=4)
         json_files.append(os.path.abspath(json_filename))
