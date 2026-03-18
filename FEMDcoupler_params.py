@@ -3,8 +3,8 @@
 # ==============================================================================
 class ParamConfig:
     # --- LEGEND / ABBREVIATIONS ---
-    # FE: Finite Element       -> The surrounding continuum part of the domain
-    # MD: Molecular Dynamics   -> The particle-based core of the domain
+    # MD: Molecular Dynamics   -> The particle-based core of the setup
+    # FE: Finite Element       -> The surrounding continuum part of the setup
     # BD: Bridging Domain      -> The transition/overlap region between FE and MD
     
     # --- PATH & FILE HANDLING ----
@@ -12,7 +12,7 @@ class ParamConfig:
     output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
     generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
     extra_setup_folder = True       # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
-    skip_abaqus_GUI = True          # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
+    skip_abaqus_GUI = False         # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
 
     # --- FE GEOMETRY PARAMETERS ---
     # (a) Rectangular FE systam: set 'circular_burrito_radius = None' below to use
@@ -22,23 +22,21 @@ class ParamConfig:
     circular_burrito_radius = None  # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
     pbc_direction = 2  # direction of periodic boundary conditions; 1: x, 2: y, 3: z
 
-
     # --- FE REGION & PARTITION PARAMETERS ---
     bridge_thickness = 12  # FE extends this much into MD box, creating the BD
     default_mesh_size = 10  # default mesh size, which is automatically adapted to match the domain sizes well
 #    mesh_coarsening_factor = 3    # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1 # NOT IMPLEMENTED
     tol = 1e-6
-
+    
     full_elem_bridge = True        # if True, FE elements are always fully covered with MD particles in the BD (mesh size for BD is seperately calculated from rest of FE); if False, MD can also extend into only parts of FE elements (BD mesh size is calculated together with rest of FE)
     bridge_cellset = True          # if True, BD is a seperate cell set; if False, BD is part of the FE cell set (and no separate BD cellset is created)
     have_padding = True            # if True, creates a padding layer of FE elements whereever there is no FE(/BD) layer (i.e. where we have PBCs in the MD system)
     
     mesh_md_region = True          # if True, meshes the MD region as well
-    mesh_cutout_region = False     # if True, meshes the "empty" (cut/notch) region as well
+    mesh_cutout_region = True      # if True, meshes the "empty" (cut/notch) region as well
     have_iface = False             # if True, creates a nodeset at the boundary between the FE(/BD) and the pure MD partition
     
     dPBC_correction = True         # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
-
 
     # --- MD PARAMETERS ---
     dpd_thickness = 15  # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion
@@ -47,11 +45,10 @@ class ParamConfig:
     anchor_symmetric_correction = True  # if true, adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors
     ANCHOR_ATOM_MASS_VAL = 1.0e-50      # mass of the anchor atoms (must be non-zero)
     truncate_chains = True              # if True, truncates border chains in directions of specified domain_min_coords and/or domain_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
-    remove_molecules_threshold = 3      # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
+    remove_molecules_threshold = None   # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
     remove_bridge_interactions = False  # if True, removes all bonded, angle, dihedral, and improper interactions between atoms within bridging region if ALL involved atoms are inside brdige (excludes anchor bonds)
 
-
-    # --- FRACTURE PARAMETERS ---
+    # --- FRACTURE PARAMETERS (optional) ---
     # - GENERAL -
     md_remove_shape = 'ellipse'   # cutout shape in MD: 'ellipse', 'cube' | holds for cutout and notch
 
@@ -71,43 +68,51 @@ class ParamConfig:
 
 
     # --- LAMMPS PREPROCESSING (optional) ---
-    # - General -
+    # -- General --
     lammps_potential_file = "silica.potential"  # path to a LAMMPS potential/interaction file (pair_style, pair_coeff, neigh_modify, etc.); if None, only potentials from the .data file header are used
     lammps_units = "metal"  # LAMMPS unit system; must match the units used in the input .data file (common: "lj", "real", "metal", "si")
-    lammps_pressure_bridge = True                # if True, applies constant pressure compensating per-atom forces to bridge-region atoms during minimization and equilibration (pressure-to-force unit conversion is done automatically based on lammps_units)
-    lammps_pressure_target = 0.0  # target pressure in LAMMPS pressure units (e.g., atm for "real", bar for "metal", dimensionless for "lj"); only used when lammps_pressure_bridge is True
+    
+    lammps_pressure_target = 0                   # if set to a number (units of pressure), applies this pressure via pressure-compensating per-atom forces to the bridge-region atoms during minimization and equilibration (pressure-to-force unit conversion is done automatically based on lammps_units); if None, feature is disabled (no pressure application/compensation)
+    lammps_kill_stray_distance = 3               # if set to a number, deletes any atoms that drift further than this distance from the model boundaries (initial boundaries + lammps_fixed_boun_extension) during minimization or equilibration; if None, feature is disabled
+    lammps_fixed_boun_extension = None           # if set to a number (including 0), for each non-periodic/bridge direction, extends the MD box by this value, sets the boundary type to "m" (fixed-minimum), and applies repulsive harmonic walls during minimization and reflective walls during equilibration to keep atoms inside. If None, uses default shrink-wrapped "s" boundaries without walls (i.e. free/open boundaries in bridge directions). Note: consider increasing bridge_thickness (& lammps_min_thickness/lammps_equil_thickness, if used with a number) to account for the value added here
+    lammps_export_fixed_boundary = True          # if True, retains the specified box boundary extension (from lammps_fixed_boun_extension (if not None) -> new box bouns = each initial box boun + lammps_fixed_boun_extension) in the exported LAMMPS data files; if False, shrink-wraps the boundaries back to the actual atom limits for each write_data
+    
+    # - Electric dipole moment neutralization -
+    lammps_neutralize_dipole = True             # if True, automatically counteracts the global dipole moment in all nonperiodic/bridge directions by iteratively shifting external anions prior to minimizations & equilibration
 
     # - Minimization -
-    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion.
+    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion
     lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
-    lammps_min_criteria = "0.0 1e-8 200 2000"    # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
-    lammps_min_thickness = "bridge"              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
+    lammps_min_criteria = "0.0 1e-8 10000 100000"  # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
+    lammps_min_thickness = None              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
     lammps_equilibration = True                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
-    lammps_equil_steps = 500                     # number of time steps to run for equilibration
-    lammps_equil_timestep = 1.0                  # timestep size in LAMMPS units
+    lammps_equil_steps = 10000                  # number of time steps to run for equilibration
+    lammps_equil_timestep = 0.0016               # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
-    lammps_equil_damp = 500.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
-    lammps_equil_thickness = None                # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
+    lammps_equil_damp = 100.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
+    lammps_equil_thickness = None            # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
 
     # -- LAMMPS EXECUTION SETTINGS --
     lammps_execution_mode = "slurm"              # execution mode for LAMMPS preprocessing: "local" starts LAMMPS directly; "slurm" creates an execution directory with a job script for semi-automatic cluster submission
     lammps_local_command = "lmp"                 # Local Execution: LAMMPS executable command or full path (e.g., "lmp", "lmp_serial", "/usr/local/bin/lmp_mpi")
     lammps_cluster_srun_cmd = "srun"             # Cluster Execution: the command to execute lammps in slurm (e.g. srun, mpirun)
-    lammps_cluster_lammps_cmd = "lmp"            # Cluster Execution: the lammps executable to call on the cluster
+    lammps_cluster_lammps_cmd = "/home/hpc/b136dc/b136dc18/lammps/src/lmp_mpi" # Cluster Execution: the lammps executable to call on the cluster
     lammps_cluster_header = """#!/bin/bash -l
 #SBATCH --job-name=FEMDcouplerJob_%j
 #SBATCH --partition=singlenode
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=72
 #SBATCH --cpus-per-task=1
-#SBATCH --time=00:30:00
+#SBATCH --time=05:00:00
 #SBATCH --export=NONE
 #SBATCH --output=job_%j.log
 #SBATCH --error=Job_%j.err
 unset SLURM_EXPORT_ENV
-module load lammps/20221222-intel-impi-mkl"""
+module load intel/2021.7.0
+module load intelmpi/2021.7.0
+export LD_LIBRARY_PATH=/home/hpc/b136dc/b136dc18/lammps/src:$LD_LIBRARY_PATH"""
 
 
 

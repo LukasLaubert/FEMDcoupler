@@ -17,6 +17,41 @@ def execute_fe_worker(json_file):
         script_abs = os.path.abspath("create_part_mesh.py")
         output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
 
+        # --- Wait for LAMMPS preprocessing output before starting Abaqus ---
+        # Only needed when execution mode requires an external/manual LAMMPS run.
+        exec_mode = params.get('lammps_execution_mode', 'local').lower()
+        min_param = params.get('lammps_minimization', False)
+        do_pre  = min_param in (True, 'pre', 'dual')
+        do_post = min_param in ('post', 'dual')
+        do_equil = bool(params.get('lammps_equilibration', False))
+        needs_lammps_output = do_pre or do_post or do_equil
+        waits_externally = exec_mode in ('slurm', 'cluster', 'manual')
+
+        if needs_lammps_output and waits_externally:
+            output_file_base = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0]
+            if do_post:
+                target_data_path = output_file_base + "_3bounTrunPostMin.data"
+            elif do_equil:
+                target_data_path = output_file_base + "_2bounTrunEquil.data"
+            else:
+                target_data_path = output_file_base + "_1bounTrunPreMin.data"
+
+            if not os.path.exists(target_data_path):
+                print("[FE] Waiting for LAMMPS output before starting Abaqus...")
+                wait_start = time.time()
+                while not os.path.exists(target_data_path):
+                    elapsed = int(time.time() - wait_start)
+                    dots = "." * ((elapsed % 3) + 1)
+                    sys.stdout.write("\r  [Elapsed: {}s] Waiting for {} {:<3}".format(
+                        elapsed, os.path.basename(target_data_path), dots))
+                    sys.stdout.flush()
+                    time.sleep(1)
+                total_wait = int(time.time() - wait_start)
+                sys.stdout.write("\r  [Elapsed: {}s] Found LAMMPS output! Starting Abaqus now.{}\n".format(
+                    total_wait, " " * 20))
+                sys.stdout.flush()
+        # ---------------------------------------------------------------------
+
         print("[FE] Starting mesh creation...")
         if os.name == 'nt':
             r1 = subprocess.call('abaqus cae {name}={script} -- "{json}"'.format(name=abaqus_mode, script=script_abs, json=json_abs), cwd=output_dir, shell=True)

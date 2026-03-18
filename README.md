@@ -19,8 +19,8 @@ The workflow is orchestrated through a series of Python scripts that use Abaqus 
     - **Molecule Cleanup**: Automated removal of molecules or fragments whose atom count is at or below a defined threshold, regardless of their origin (pre-existing or formed by other operations like cuts/notches/truncation).
     - **DPD Support**: Capabilities to re-type atoms near non-periodic boundaries, facilitating Dissipative Particle Dynamics (DPD) setups.
 - **MD System Minimization & Equilibration**: Optionally performs energy minimization and/or time integration (equilibration) of the MD system (using LAMMPS) after boundary preparation and before anchor atom and notch/cut insertion. 
-    - **Minimization modes**: Configure minimization to run before equilibration (`"pre"`), after (`"post"`), or both (`"dual"`).
-    - **Local & Cluster Execution**: Native support for automatic local runs and semi-automatic SLURM cluster execution. For cluster runs, it automatically prepares a LAMMPS input file and a job submission script within a dedicated directory, waiting for the returned data files before resuming the workflow.
+    - **Boundary & Pressure Control**: Includes optional box extensions and force-based per-atom pressure compensation for bridge-region atoms to mimic bulk surroundings.
+    - **Local & Cluster Execution**: Native support for automatic local runs and semi-automatic SLURM cluster execution.
 - **Configuration**: A centralized Python configuration file (`FEMDcoupler_params.py`) allows for customization of the model, from geometry and mesh size to pre-crack parameters. This script generates a JSON configuration file used by the subsequent pipeline.
 
 ## Software Requirements

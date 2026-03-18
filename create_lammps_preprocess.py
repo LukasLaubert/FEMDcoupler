@@ -7,8 +7,8 @@ of the MD system after boundary cutting and chain cleanup.
 Uses subprocess (not the Python LAMMPS API) so that any LAMMPS
 installation works without requiring Python bindings.
 
-The generated .in script and LAMMPS log are kept alongside the
-intermediate .data file for debugging and archival.
+The generated .in script and LAMMPS log are kept alongside
+intermediate .data files for debugging and archival.
 """
 
 import os
@@ -103,6 +103,24 @@ def _detect_atom_style(data_filepath):
                 return "atomic"  # fallback if no style specified
     return "atomic"
 
+def _read_data_bounds(data_filepath):
+    """Reads xlo, xhi, ylo, yhi, zlo, zhi from LAMMPS data file."""
+    bounds = {}
+    with open(data_filepath, "r") as f:
+        for line in f:
+            if "xlo xhi" in line:
+                parts = line.split()
+                bounds['x'] = (parts[0], parts[1])
+            elif "ylo yhi" in line:
+                parts = line.split()
+                bounds['y'] = (parts[0], parts[1])
+            elif "zlo zhi" in line:
+                parts = line.split()
+                bounds['z'] = (parts[0], parts[1])
+            if len(bounds) == 3:
+                break
+    return bounds
+
 
 # ==============================================================================
 # LAMMPS input script generation
@@ -111,10 +129,62 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     """
     Generates a LAMMPS input script string for energy minimization (pre/post) and equilibration with optional bridge pressure compensation.
     """
-    units = params['lammps_units']
+    # --- Parameter extraction (One confined block) ---
+    units              = params['lammps_units']
+    min_style          = params['lammps_min_style']
+    min_criteria       = params['lammps_min_criteria']
+    min_param          = params.get('lammps_minimization', False)
+    do_pre             = min_param in (True, 'pre', 'dual')
+    do_post            = min_param in ('post', 'dual')
+    do_equil           = bool(params.get('lammps_equilibration', False))
+    exec_mode          = str(params.get('lammps_execution_mode', 'local')).lower()
+    is_cluster         = exec_mode in ('slurm', 'cluster')
+    ext_raw            = params.get('lammps_fixed_boun_extension')
+    extension          = float(ext_raw) if ext_raw is not None else None
+    retain_boun        = bool(params.get('lammps_export_fixed_boundary'))
+    neutralize_dipole  = bool(params.get('lammps_neutralize_dipole', False))
+    domain_min         = params['domain_min_coords']
+    domain_max         = params['domain_max_coords']
+    
+    # Optional parameters with default fallbacks and explicit types
+    potential_file     = params.get('lammps_potential_file')
+    p_target_raw       = params.get('lammps_pressure_target')
+    pressure_target    = float(p_target_raw) if p_target_raw is not None else None
+    bridge_thickness   = float(params.get('bridge_thickness', 10.0))
+    
+    # Kill Zone
+    k_raw              = params.get('lammps_kill_stray_distance')
+    kill_dist          = float(k_raw) if k_raw is not None else None
+    
+    # Minimization / Equilibration settings
+    min_thickness_raw  = params.get('lammps_min_thickness', 'bridge')
+    equil_thickness_raw = params.get('lammps_equil_thickness', None)
+    equil_temp         = float(params.get('lammps_equil_temp', 300.0))
+    equil_damp         = float(params.get('lammps_equil_damp', 100.0))
+    equil_dt           = float(params.get('lammps_equil_timestep', 1.0))
+    equil_steps        = int(params.get('lammps_equil_steps', 10000))
+    
+    # Internal variables
     atom_style = _detect_atom_style(intermediate_data_path)
-    min_style = params['lammps_min_style']
-    min_criteria = params['lammps_min_criteria']
+    is_constrained = extension is not None
+    airbag = 0.5  # thickness of the repelling wall at simulation boundary
+    if is_constrained:
+        assert extension is not None
+        total_ext = extension + airbag
+    else:
+        total_ext = None
+
+    def append_kill_step(label, line_list):
+        if kill_dist is not None:
+            line_list.append("")
+            line_list.append("# --- STRAY ATOM CLEANUP ({}) ---".format(label))
+            line_list.append("variable n_pre_kill_{} equal $(count(all))".format(label))
+            # Only use 'bond yes' if we have a molecular or full atom style (as demanded by LAMMPS)
+            bond_kw = "bond yes " if 'molecular' in atom_style or 'full' in atom_style else ""
+            line_list.append("delete_atoms region r_kill_all {}compress no".format(bond_kw))
+            line_list.append("variable n_post_kill_{} equal $(count(all))".format(label))
+            line_list.append("variable n_stray_{} equal $(v_n_pre_kill_{} - v_n_post_kill_{})".format(label, label, label))
+            line_list.append("variable n_total_stray_deleted equal $(v_n_total_stray_deleted + v_n_stray_{})".format(label))
     
     # Calculate thermo frequency for minimization (aim for ~10 outputs, min frequency 10)
     try:
@@ -123,21 +193,18 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
         min_max_iter = 100
     min_thermo_freq = max(10, min_max_iter // 10)
 
-    min_param = params.get('lammps_minimization', False)
-    do_pre = min_param in (True, 'pre', 'dual')
-    do_post = min_param in ('post', 'dual')
-    do_equil = bool(params.get('lammps_equilibration', False))
-    is_cluster = params.get('lammps_execution_mode', 'local').lower() == 'slurm'
-
-    # Determine boundary conditions: p where domain coord is None (PBC), s otherwise
+    # Determine boundary conditions: p for PBC, s initially to read safely, then m/s
     domain_min = params['domain_min_coords']
     domain_max = params['domain_max_coords']
-    bc = []
+    bc_load_safe = []
+    bc_simulation = []
     for i in range(3):
         if domain_min[i] is None and domain_max[i] is None:
-            bc.append("p")
+            bc_load_safe.append("p")
+            bc_simulation.append("p")
         else:
-            bc.append("s")
+            bc_load_safe.append("s")
+            bc_simulation.append("m" if is_constrained else "s")
 
     # Convert paths to forward slashes for LAMMPS compatibility
     if is_cluster:
@@ -150,6 +217,10 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     pre_path_lmp = base_lmp + "_1bounTrunPreMin.data"
     equil_path_lmp = base_lmp + "_2bounTrunEquil.data"
     post_path_lmp = base_lmp + "_3bounTrunPostMin.data"
+    dir_labels = ['x', 'y', 'z']
+
+    # Determine active bridge directions (where domain coords are not None)
+    active_dirs = [i for i in range(3) if domain_min[i] is not None or domain_max[i] is not None]
 
     lines = []
     lines.append("# === FEMDcoupler: LAMMPS Preprocessing (Minimization/Equil) ===")
@@ -158,53 +229,254 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     lines.append("units {}".format(units))
     lines.append("atom_style {}".format(atom_style))
     lines.append("dimension 3")
-    lines.append("boundary {} {} {}".format(bc[0], bc[1], bc[2]))
+    lines.append("boundary {} {} {}".format(bc_load_safe[0], bc_load_safe[1], bc_load_safe[2]))
     lines.append("")
     lines.append("# Read data")
     lines.append("read_data {}".format(data_path_lmp))
+    
+    # Capture original box dimensions from the data file (Optimal Periodic BCs)
+    # These serve as the master geographic frame for all physics, local regions, and dipole logic.
+    lines.append("variable orig_xlo equal $(xlo)")
+    lines.append("variable orig_xhi equal $(xhi)")
+    lines.append("variable orig_ylo equal $(ylo)")
+    lines.append("variable orig_yhi equal $(yhi)")
+    lines.append("variable orig_zlo equal $(zlo)")
+    lines.append("variable orig_zhi equal $(zhi)")
+    lines.append("variable orig_lx  equal $(lx)")
+    lines.append("variable orig_ly  equal $(ly)")
+    lines.append("variable orig_lz  equal $(lz)")
+    
+    # Aliases for dipole neutralization logic (backward compatibility)
+    lines.append("variable x_init   equal v_orig_lx")
+    lines.append("variable y_init   equal v_orig_ly")
+    lines.append("variable z_init   equal v_orig_lz")
+    lines.append("")
+        
+    lines.append("run 0 post no") # Sync state and apply boundary types
     lines.append("")
 
+    # If no dipole neutralization is active, we still need the kill zone defined here
+    if not (neutralize_dipole and active_dirs) and kill_dist is not None:
+        lines.append("# --- STRAY ATOM KILL ZONE DEFINITION (Non-Dipole Branch) ---")
+        lines.append("variable n_total_stray_deleted equal 0")
+        lines.append("variable n_stray_PreMin equal 0")
+        lines.append("variable n_stray_Equilibration equal 0")
+        lines.append("variable n_stray_PostMin equal 0")
+        
+        assert kill_dist is not None
+        eff_kill_dist = kill_dist + (extension if extension is not None else 0.0)
+        kill_regions = []
+        for i in active_dirs:
+            d = dir_labels[i]
+            # Region coordinates cover the vacuum beyond the model domain
+            lo_args = ["INF"] * 6
+            lo_args[i*2 + 1] = "$(v_orig_{}lo - {:.10g})".format(d, eff_kill_dist)
+            lines.append("region r_kill_{}lo block {} units box".format(d, " ".join(lo_args)))
+            
+            hi_args = ["INF"] * 6
+            hi_args[i*2] = "$(v_orig_{}hi + {:.10g})".format(d, eff_kill_dist)
+            lines.append("region r_kill_{}hi block {} units box".format(d, " ".join(hi_args)))
+            
+            kill_regions.extend(["r_kill_{}lo".format(d), "r_kill_{}hi".format(d)])
+        
+        if kill_regions:
+            lines.append("region r_kill_all union {n} {rs}".format(n=len(kill_regions), rs=" ".join(kill_regions)))
+        lines.append("")
+
+    # -------------------------------------------------------------------
+    # DYNAMIC DIPOLE NEUTRALIZATION (Adaptive Physics)
+    # -------------------------------------------------------------------
+    if neutralize_dipole and active_dirs:
+        lines.append("")
+        lines.append("# --- DYNAMIC DIPOLE NEUTRALIZATION ---")
+        lines.append("variable lmp_is_anion atom \"q < -0.01\"")
+        
+        lines.append("# Global computes for dipole state")
+        lines.append("compute lmp_sys_dipole all dipole")
+        lines.append("variable lmp_q_val atom q")
+        lines.append("compute lmp_q_min all reduce min v_lmp_q_val")
+        lines.append("variable lmp_atom_id atom id")
+        lines.append("run 0 post no  # Must run once after computes are defined to initialize them")
+
+        for i in active_dirs:
+            d = dir_labels[i]
+            col = i + 1 # x=1, y=2, z=3
+            
+            lines.append("")
+            lines.append("# --- {D} DIRECTION ---".format(D=d.upper()))
+            lines.append("group anions variable lmp_is_anion")
+            lines.append("variable count_dec_{d} equal 0".format(d=d))
+            lines.append("variable count_inc_{d} equal 0".format(d=d))
+            
+            lines.append("compute lmp_{d}max anions reduce max v_lmp_atom_id {d} replace 1 2".format(d=d))
+            lines.append("compute lmp_{d}min anions reduce min v_lmp_atom_id {d} replace 1 2".format(d=d))
+            lines.append("group anions variable lmp_is_anion")
+            lines.append("run 0 post no  # initialize lmp_{d}min/max and sys_dipole".format(d=d))
+            
+            lines.append("")
+            # Variables depending on computes MUST be defined AFTER the run 0
+            lines.append("variable loop_target_id_dec_{d} equal \"round(c_lmp_{d}min[1])\"".format(d=d))
+            lines.append("variable loop_target_id_inc_{d} equal \"round(c_lmp_{d}max[1])\"".format(d=d))
+            lines.append("variable lmp_q_step_{d}  equal abs(c_lmp_q_min)".format(d=d))
+            lines.append("variable lmp_limit_{d}   equal \"0.6 * v_lmp_q_step_{d} * v_{d}_init\"".format(d=d))
+            lines.append("variable current_dipole_{d} equal c_lmp_sys_dipole[{col}]".format(d=d, col=col))
+            lines.append("label loop_{d}".format(d=d))
+            lines.append("print \"Checking {D}-Dipole: ${{current_dipole_{d}}} (limit: +/-${{lmp_limit_{d}}})\"".format(D=d.upper(), d=d))
+            
+            # Case A: Dipole too positive -> Decrease by moving an anion from lo to hi
+            lines.append("if \"${{current_dipole_{d}}} > ${{lmp_limit_{d}}}\" then &".format(d=d))
+            lines.append("  \"group to_move id ${{loop_target_id_dec_{0}}}\" &".format(d))
+            lines.append("  \"variable d{0}_pos_before equal c_lmp_{0}min[2]\" &".format(d))
+            
+            displace_vec = ["0.0", "0.0", "0.0"]
+            displace_vec[i] = "${{{0}_init}}".format(d)
+            lines.append("  \"displace_atoms to_move move {0}\" &".format(" ".join(displace_vec)))
+            lines.append("  \"run 0 post no\" &")
+            lines.append("  \"variable d{0}_pos_after equal v_d{0}_pos_before+${{{0}_init}}\" &".format(d))
+            lines.append("  \"variable count_dec_{0} equal $(v_count_dec_{0}+1)\" &".format(d))
+            lines.append("  \"print 'Moved anion (ID: ${{loop_target_id_dec_{d}}}) from {d}lo to {d}hi ({D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'\" &".format(D=d.upper(), d=d))
+            lines.append("  \"group anions subtract anions to_move\" &")  # exclude moved atom from future picks
+            lines.append("  \"group to_move clear\" &")
+            lines.append("  \"jump SELF loop_{0}\"".format(d))
+
+            # Case B: Dipole too negative -> Increase by moving an anion from hi to lo
+            lines.append("if \"${{current_dipole_{d}}} < -${{lmp_limit_{d}}}\" then &".format(d=d))
+            lines.append("  \"group to_move id ${{loop_target_id_inc_{0}}}\" &".format(d))
+            lines.append("  \"variable d{0}_pos_before equal c_lmp_{0}max[2]\" &".format(d))
+            
+            displace_vec_neg = ["0.0", "0.0", "0.0"]
+            displace_vec_neg[i] = "-${{{0}_init}}".format(d)
+            lines.append("  \"displace_atoms to_move move {0}\" &".format(" ".join(displace_vec_neg)))
+            lines.append("  \"run 0 post no\" &")
+            lines.append("  \"variable d{0}_pos_after equal v_d{0}_pos_before-${{{0}_init}}\" &".format(d))
+            lines.append("  \"variable count_inc_{0} equal $(v_count_inc_{0}+1)\" &".format(d))
+            lines.append("  \"print 'Moved anion (ID: ${{loop_target_id_inc_{d}}}) from {d}hi to {d}lo ({D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'\" &".format(D=d.upper(), d=d))
+            lines.append("  \"group anions subtract anions to_move\" &")  # exclude moved atom from future picks
+            lines.append("  \"group to_move clear\" &")
+            lines.append("  \"jump SELF loop_{0}\"".format(d))
+        
+            lines.append("print \"Dipole Moment Neutralization in {D} finished: ${{count_inc_{d}}} atoms moved to lo, ${{count_dec_{d}}} atoms moved to hi.\"".format(D=d.upper(), d=d))
+
+        lines.append("")
+        lines.append("# Cleanup dipole variables")
+        lines.append("uncompute lmp_sys_dipole")
+        lines.append("uncompute lmp_q_min")
+        for d in dir_labels:
+            if d in [dir_labels[id] for id in active_dirs]:
+                lines.append("uncompute lmp_{0}min".format(d))
+                lines.append("uncompute lmp_{0}max".format(d))
+        lines.append("variable lmp_atom_id delete")
+        lines.append("")
+        
+        lines.append("# --- Re-center system to initial geometric center ---")
+        for i, d in enumerate(dir_labels):
+            lines.append("variable {d}_new_min equal $(bound(all,{d}min))".format(d=d))
+            lines.append("variable {d}_new_max equal $(bound(all,{d}max))".format(d=d))
+            lines.append("variable {d}_shift equal \"((v_orig_{d}lo+v_orig_{d}hi)/2) - ((v_{d}_new_min+v_{d}_new_max)/2)\"".format(d=d))
+
+        displace_all_vec = ["0.0", "0.0", "0.0"]
+        for i in active_dirs:
+            d = dir_labels[i]
+            displace_all_vec[i] = "${{{d}_shift}}".format(d=d)
+
+        lines.append("displace_atoms all move {0}".format(" ".join(displace_all_vec)))
+        lines.append("run 0 post no  # Sync state after re-centering")
+        
+        for i, d in enumerate(dir_labels):
+            lines.append("variable {d}_new_min delete".format(d=d))
+            lines.append("variable {d}_new_max delete".format(d=d))
+            lines.append("variable {d}_shift delete".format(d=d))
+        lines.append("")
+
+        if kill_dist is not None:
+            lines.append("# --- STRAY ATOM KILL ZONE DEFINITION ---")
+            lines.append("variable n_total_stray_deleted equal 0")
+            lines.append("variable n_stray_PreMin equal 0")
+            lines.append("variable n_stray_Equilibration equal 0")
+            lines.append("variable n_stray_PostMin equal 0")
+            
+            assert kill_dist is not None
+            eff_kill_dist = kill_dist + (extension if extension is not None else 0.0)
+            kill_regions = []
+            
+            for i in active_dirs:
+                d = dir_labels[i]
+                # Region coordinates cover the vacuum beyond the model domain
+                lo_args = ["INF"] * 6
+                lo_args[i*2 + 1] = "$(v_orig_{}lo - {:.10g})".format(d, eff_kill_dist)
+                lines.append("region r_kill_{}lo block {} units box".format(d, " ".join(lo_args)))
+                
+                hi_args = ["INF"] * 6
+                hi_args[i*2] = "$(v_orig_{}hi + {:.10g})".format(d, eff_kill_dist)
+                lines.append("region r_kill_{}hi block {} units box".format(d, " ".join(hi_args)))
+                
+                kill_regions.extend(["r_kill_{}lo".format(d), "r_kill_{}hi".format(d)])
+            
+            if kill_regions:
+                lines.append("region r_kill_all union {n} {rs}".format(n=len(kill_regions), rs=" ".join(kill_regions)))
+        lines.append("")
+
+        lines.append("print \"DIPOLE NEUTRALIZATION SUMMARY:\"")
+        for i in active_dirs:
+            d = dir_labels[i]
+            lines.append("print \"  {D}-Direction: ${{count_inc_{d}}} atoms moved to lo, ${{count_dec_{d}}} atoms moved to hi\"".format(D=d.upper(), d=d))
+
+
+    harmonic_fixes_pre = []
+    if is_constrained:
+        lines.append("# Apply boundary extension and constraints")
+        
+        cb_final_args = []
+        for i in active_dirs:
+            d = dir_labels[i]
+            # Set absolute box dimensions according to the desired extension (incl. user's free volume + airbag layer)
+            cb_final_args.append("{0} final $(v_orig_{0}lo - {1:.10g}) $(v_orig_{0}hi + {1:.10g})".format(d, total_ext))
+        
+        # Enforce target box and boundary in a single event to prevent intermediate clipping/drifting
+        lines.append("change_box all {} boundary {}".format(" ".join(cb_final_args), " ".join(bc_simulation)))
+
+        for i in active_dirs:
+            d = dir_labels[i]
+            # Harmonic wall acts ONLY within the airbag layer, leaving the actual extension free
+            hlo = "f_wall_h_{}lo".format(d)
+            hhi = "f_wall_h_{}hi".format(d)
+            lines.append("fix {} all wall/harmonic {}lo EDGE 1000.0 1.0 {}".format(hlo, d, airbag))
+            lines.append("fix_modify {} energy yes".format(hlo))
+            lines.append("fix {} all wall/harmonic {}hi EDGE 1000.0 1.0 {}".format(hhi, d, airbag))
+            lines.append("fix_modify {} energy yes".format(hhi))
+            harmonic_fixes_pre.extend([hlo, hhi])
+        lines.append("")
+
     # Include potential file if specified
-    potential_file = params.get('lammps_potential_file')
     if potential_file is not None:
         pot_path_lmp = os.path.basename(potential_file).replace("\\", "/") if is_cluster else potential_file.replace("\\", "/")
         lines.append("# Interaction potentials")
         lines.append("include {}".format(pot_path_lmp))
         lines.append("")
 
-    # Determine active bridge directions (where domain coords are not None)
-    dir_labels = ['x', 'y', 'z']
-    active_dirs = [i for i in range(3)
-                   if domain_min[i] is not None or domain_max[i] is not None]
-
     # Bridge pressure compensation
-    pressure_bridge = params.get('lammps_pressure_bridge', False)
+    pressure_bridge = pressure_target is not None
     if pressure_bridge:
-        bridge_thickness = params['bridge_thickness']
-        pressure_target = params['lammps_pressure_target']
+        assert pressure_target is not None
         p_factor = _pressure_force_conversion_factor(units)
 
-        lines.append("# Bridge pressure compensation")
-        lines.append("# (constant forces applied during minimization)")
+        lines.append("# Bridge pressure compensation: Constant per-atom forces applied based on material cross-section")
+        lines.append("variable lmp_total_ext equal {:.10g}".format(total_ext if total_ext is not None else 0.0))
+
 
         for i in active_dirs:
             d = dir_labels[i]
+            lines.append("variable {d}lo_bridge equal v_orig_{d}lo+{bt}".format(d=d, bt=bridge_thickness))
+            lines.append("variable {d}hi_bridge equal v_orig_{d}hi-{bt}".format(d=d, bt=bridge_thickness))
 
-            lines.append("")
-            lines.append("variable {d}lo_bridge equal {d}lo+{bt}".format(d=d, bt=bridge_thickness))
-            lines.append("variable {d}hi_bridge equal {d}hi-{bt}".format(d=d, bt=bridge_thickness))
-
-            # Build region block arguments based on dimension
-            # LAMMPS block args: xlo xhi ylo yhi zlo zhi
+            # Build region block arguments based on dimension; LAMMPS block args: xlo xhi ylo yhi zlo zhi
             region_lo_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
             region_hi_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
             region_lo_args[i * 2 + 1] = "$(v_{}lo_bridge)".format(d)  # upper bound = bridge boundary
             region_hi_args[i * 2] = "$(v_{}hi_bridge)".format(d)      # lower bound = bridge boundary
 
-            lines.append("region r_bridge_{d}lo block {args} units box".format(
-                d=d, args=" ".join(region_lo_args)))
-            lines.append("region r_bridge_{d}hi block {args} units box".format(
-                d=d, args=" ".join(region_hi_args)))
+            lines.append("region r_bridge_{d}lo block {args} units box".format(d=d, args=" ".join(region_lo_args)))
+            lines.append("region r_bridge_{d}hi block {args} units box".format(d=d, args=" ".join(region_hi_args)))
 
             lines.append("group g_bridge_{d}lo region r_bridge_{d}lo".format(d=d))
             lines.append("group g_bridge_{d}hi region r_bridge_{d}hi".format(d=d))
@@ -212,15 +484,16 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
             lines.append("variable count_bridge_{d}hi equal count(g_bridge_{d}hi)".format(d=d))
 
             # Force variables: F = P * A_cross * conversion / N_atoms
-            area_dims = [dir_labels[j] for j in range(3) if j != i]
-            area_expr = "l{}*l{}".format(area_dims[0], area_dims[1])
+            # We use the static v_orig_l variables captured from the initial data file bounds.
+            length_exprs = []
+            for j in range(3):
+                if j != i:
+                    length_exprs.append("v_orig_l{}".format(dir_labels[j]))
+            
+            area_expr = "{}*{}".format(length_exprs[0], length_exprs[1])
 
-            lines.append(
-                "variable force_press_{d}lo equal (v_count_bridge_{d}lo>0)*({p}*{area}*{pf}/(v_count_bridge_{d}lo+1.0e-12))".format(
-                    d=d, p=pressure_target, area=area_expr, pf=p_factor))
-            lines.append(
-                "variable force_press_{d}hi equal (v_count_bridge_{d}hi>0)*(-{p}*{area}*{pf}/(v_count_bridge_{d}hi+1.0e-12))".format(
-                    d=d, p=pressure_target, area=area_expr, pf=p_factor))
+            lines.append("variable force_press_{d}lo equal (v_count_bridge_{d}lo>0)*({p}*{area}*{pf}/(v_count_bridge_{d}lo+1.0e-12))".format(d=d, p=pressure_target, area=area_expr, pf=p_factor))
+            lines.append("variable force_press_{d}hi equal (v_count_bridge_{d}hi>0)*(-{p}*{area}*{pf}/(v_count_bridge_{d}hi+1.0e-12))".format(d=d, p=pressure_target, area=area_expr, pf=p_factor))
 
             # Apply addforce with constant evaluation ($(v_...) for minimization)
             force_lo = ["0.0", "0.0", "0.0"]
@@ -228,29 +501,23 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
             force_lo[i] = "$(v_force_press_{}lo)".format(d)
             force_hi[i] = "$(v_force_press_{}hi)".format(d)
 
-            lines.append(
-                "fix fix_press_{d}lo g_bridge_{d}lo addforce {fx} {fy} {fz}".format(
-                    d=d, fx=force_lo[0], fy=force_lo[1], fz=force_lo[2]))
+            lines.append("fix fix_press_{d}lo g_bridge_{d}lo addforce {fx} {fy} {fz}".format(d=d, fx=force_lo[0], fy=force_lo[1], fz=force_lo[2]))
             
             # Note: We evaluate energy if any minimization (pre or post) is requested.
             if do_pre or do_post:
                 lines.append("fix_modify fix_press_{d}lo energy yes".format(d=d))
             
-            lines.append(
-                "fix fix_press_{d}hi g_bridge_{d}hi addforce {fx} {fy} {fz}".format(
-                    d=d, fx=force_hi[0], fy=force_hi[1], fz=force_hi[2]))
+            lines.append("fix fix_press_{d}hi g_bridge_{d}hi addforce {fx} {fy} {fz}".format(d=d, fx=force_hi[0], fy=force_hi[1], fz=force_hi[2]))
             
             if do_pre or do_post:
                 lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
-            
-    lines.append("")
+
 
     # Resolve mobile surface thickness for minimization
-    surf_param = params.get('lammps_min_thickness', 'bridge')
-    if surf_param == 'bridge':
-        mobile_thickness = params['bridge_thickness']
-    elif isinstance(surf_param, (int, float)):
-        mobile_thickness = float(surf_param)
+    if min_thickness_raw == 'bridge':
+        mobile_thickness = bridge_thickness
+    elif isinstance(min_thickness_raw, (int, float)):
+        mobile_thickness = float(min_thickness_raw)
     else:
         mobile_thickness = None  # all atoms mobile
 
@@ -261,30 +528,54 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
             for i in active_dirs:
                 d = dir_labels[i]
                 # Define boundary variables for LAMMPS
-                lines.append("variable {d}surf_{p}_lo equal {d}lo+{t}".format(d=d, p=prefix, t=thickness))
-                lines.append("variable {d}surf_{p}_hi equal {d}hi-{t}".format(d=d, p=prefix, t=thickness))
+                lines.append("variable {d}surf_{p}_lo equal v_orig_{d}lo+{t}".format(d=d, p=prefix, t=thickness))
+                lines.append("variable {d}surf_{p}_hi equal v_orig_{d}hi-{t}".format(d=d, p=prefix, t=thickness))
                 # lo surface slab
                 lo_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
                 lo_args[i * 2 + 1] = "$(v_{}surf_{}_lo)".format(d, prefix)
-                lines.append("region r_surf_{p}_{d}lo block {args} units box".format(
-                    p=prefix, d=d, args=" ".join(lo_args)))
+                lines.append("region r_surf_{p}_{d}lo block {args} units box".format(p=prefix, d=d, args=" ".join(lo_args)))
                 region_names.append("r_surf_{p}_{d}lo".format(p=prefix, d=d))
                 # hi surface slab
                 hi_args = ["INF", "INF", "INF", "INF", "INF", "INF"]
                 hi_args[i * 2] = "$(v_{}surf_{}_hi)".format(d, prefix)
-                lines.append("region r_surf_{p}_{d}hi block {args} units box".format(
-                    p=prefix, d=d, args=" ".join(hi_args)))
+                lines.append("region r_surf_{p}_{d}hi block {args} units box".format(p=prefix, d=d, args=" ".join(hi_args)))
                 region_names.append("r_surf_{p}_{d}hi".format(p=prefix, d=d))
 
             if region_names:
-                lines.append("region r_surf_{p}_all union {n} {rn}".format(
-                    p=prefix, n=len(region_names), rn=" ".join(region_names)))
+                lines.append("region r_surf_{p}_all union {n} {rn}".format(p=prefix, n=len(region_names), rn=" ".join(region_names)))
                 lines.append("group g_surf_{p}_all region r_surf_{p}_all".format(p=prefix))
                 lines.append("group g_interior_{p} subtract all g_surf_{p}_all".format(p=prefix))
                 lines.append("fix freeze_interior_{p} g_interior_{p} setforce 0.0 0.0 0.0".format(p=prefix))
                 lines.append("")
                 return True
         return False
+
+    def append_export(path, is_final, current_box_type):
+        lines.append("")
+        if not is_constrained:
+            lines.append("write_data {} nocoeff".format(path))
+            return
+
+        # 1. If we have an airbag (pre/post min), temporarily remove it for export
+        if current_box_type in ('pre', 'post'):
+            lines.append("# Temporarily remove airbag buffer for export")
+            cb_final_args = []
+            for i in active_dirs:
+                d = dir_labels[i]
+                cb_final_args.append("{0} final $(v_orig_{0}lo - {1:.10g}) $(v_orig_{0}hi + {1:.10g})".format(d, extension))
+            lines.append("change_box all {}".format(" ".join(cb_final_args)))
+
+        # 2. Write data (wrapped or extended-only)
+        if retain_boun:
+            lines.append("# Export retaining extended boundaries (without airbag)")
+            lines.append("write_data {} nocoeff".format(path))
+        else:
+            lines.append("# Shrink wrap boundaries for clean data export")
+            lines.append("change_box all boundary " + " ".join(bc_load_safe))
+            lines.append("write_data {} nocoeff".format(path))
+            # Restore simulation boundary for subsequent steps
+            if not is_final:
+                lines.append("change_box all boundary " + " ".join(bc_simulation))
 
     if do_pre:
         lines.append("")
@@ -297,17 +588,46 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
         lines.append("min_style {}".format(min_style))
         lines.append("minimize {}".format(min_criteria))
 
+        append_kill_step("PreMin", lines)
+
         if has_freeze_pre:
             lines.append("unfix freeze_interior_pre")
             
-        lines.append("")
-        lines.append("write_data {} nocoeff".format(pre_path_lmp))
-        lines.append("")
+        if is_constrained:
+            lines.append("# Remove harmonic walls before export to prevent unphysical forces in output")
+            for i in active_dirs:
+                d = dir_labels[i]
+                lines.append("unfix f_wall_h_{}lo".format(d))
+                lines.append("unfix f_wall_h_{}hi".format(d))
+
+        append_export(pre_path_lmp, not (do_equil or do_post), 'pre')
 
     if do_equil:
         lines.append("")
         lines.append("# === TIME INTEGRATION (EQUILIBRATION) ===")
         
+        if is_constrained:
+            lines.append("# Setup boundaries and swap harmonic walls for reflective walls")
+            if not do_pre:
+                for f in harmonic_fixes_pre:
+                    lines.append("unfix {}".format(f))
+            harmonic_fixes_pre = []  # clear them so they aren't unfixed again
+
+            cb_final_args = []
+            for i in active_dirs:
+                d = dir_labels[i]
+                # Shrink back to user-intended extension by specifying absolute bounds exactly (removing the airbag buffer)
+                cb_final_args.append("{0} final $(v_orig_{0}lo - {1:.10g}) $(v_orig_{0}hi + {1:.10g})".format(d, extension))
+            
+            # Enforce target box and boundary in a single event
+            lines.append("change_box all {} boundary {}".format(" ".join(cb_final_args), " ".join(bc_simulation)))
+            
+            lines.append("# Apply reflective walls at the actual extended boundaries")
+            ref_faces = []
+            for i in active_dirs:
+                ref_faces.extend(["{}lo EDGE".format(dir_labels[i]), "{}hi EDGE".format(dir_labels[i])])
+            lines.append("fix f_wall_reflect all wall/reflect {}".format(" ".join(ref_faces)))
+
         # Unfix previous constant minimization pressure forces, apply dynamic block
         if pressure_bridge:
             lines.append("# Switch pressure compensation to dynamic variable evaluation for integration")
@@ -324,37 +644,33 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
                 lines.append("fix fix_integ_press_{d}hi g_bridge_{d}hi addforce {fx} {fy} {fz}".format(d=d, fx=integ_force_hi[0], fy=integ_force_hi[1], fz=integ_force_hi[2]))
 
         # Resolve mobile surface thickness for equilibration
-        equil_surf_param = params.get('lammps_equil_thickness', None)
-        if equil_surf_param == 'bridge':
-            equil_mobile_thickness = params['bridge_thickness']
-        elif isinstance(equil_surf_param, (int, float)):
-            equil_mobile_thickness = float(equil_surf_param)
+        if equil_thickness_raw == 'bridge':
+            equil_mobile_thickness = bridge_thickness
+        elif isinstance(equil_thickness_raw, (int, float)):
+            equil_mobile_thickness = float(equil_thickness_raw)
         else:
             equil_mobile_thickness = None  # all atoms mobile
 
         has_freeze_equil = setup_freeze_interior(equil_mobile_thickness, "equil")
         
         # Setup velocity and integration
-        equil_temp = params.get('lammps_equil_temp', 300.0)
-        equil_damp = params.get('lammps_equil_damp', 100.0)
-        equil_dt = params.get('lammps_equil_timestep', 1.0)
-        equil_steps = int(params.get('lammps_equil_steps', 10000))
-        
         lines.append("reset_timestep 0")
         lines.append("timestep {}".format(equil_dt))
         
         if has_freeze_equil:
-            lines.append("velocity g_surf_equil_all create {T} 87287 dist gaussian loop geom".format(T=equil_temp))
+            lines.append("velocity g_surf_equil_all create {T} 87287 dist gaussian loop geom rot yes".format(T=equil_temp))
             lines.append("fix f_nvt g_surf_equil_all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
         else:
-            lines.append("velocity all create {T} 87287 dist gaussian loop geom".format(T=equil_temp))
+            lines.append("velocity all create {T} 87287 dist gaussian loop geom rot yes".format(T=equil_temp))
             lines.append("fix f_nvt all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
             
         equil_thermo_freq = max(10, equil_steps // 10)
         lines.append("thermo {}".format(equil_thermo_freq))
         lines.append("thermo_modify flush yes")
         lines.append("run {}".format(equil_steps))
-        
+
+        append_kill_step("Equilibration", lines)
+
         if has_freeze_equil:
             lines.append("unfix f_nvt")
             lines.append("unfix freeze_interior_equil")
@@ -384,13 +700,36 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
                     lines.append("fix fix_press_{d}hi g_bridge_{d}hi addforce {fx} {fy} {fz}".format(d=d, fx=static_force_hi[0], fy=static_force_hi[1], fz=static_force_hi[2]))
                     lines.append("fix_modify fix_press_{d}hi energy yes".format(d=d))
             
-        lines.append("")
-        lines.append("write_data {} nocoeff".format(equil_path_lmp))
-        lines.append("")
+        if is_constrained:
+            lines.append("# Clean up equilibration constraints")
+            lines.append("unfix f_wall_reflect")
+            
+        append_export(equil_path_lmp, not do_post, 'equil')
 
     if do_post:
         lines.append("")
         lines.append("# === POST-EQUILIBRATION ENERGY MINIMIZATION ===")
+        
+        if is_constrained:
+            lines.append("# Set boundaries for post-minimization")
+            cb_final_args = []
+            for i in active_dirs:
+                d = dir_labels[i]
+                cb_final_args.append("{0} final $(v_orig_{0}lo - {1:.10g}) $(v_orig_{0}hi + {1:.10g})".format(d, total_ext))
+            
+            # Restore target box and boundary in a single event
+            lines.append("change_box all {} boundary {}".format(" ".join(cb_final_args), " ".join(bc_simulation)))
+                
+            if do_pre or do_equil:
+                # Need to re-apply the harmonic walls since prior stages destroyed them
+                lines.append("# Restore harmonic walls for post-minimization gradient")
+                for i in active_dirs:
+                    d = dir_labels[i]
+                    lines.append("fix f_wall_h_{d}lo all wall/harmonic {d}lo EDGE 1000.0 1.0 {air}".format(d=d, air=airbag))
+                    lines.append("fix_modify f_wall_h_{d}lo energy yes".format(d=d))
+                    lines.append("fix f_wall_h_{d}hi all wall/harmonic {d}hi EDGE 1000.0 1.0 {air}".format(d=d, air=airbag))
+                    lines.append("fix_modify f_wall_h_{d}hi energy yes".format(d=d))
+        
         has_freeze_post = setup_freeze_interior(mobile_thickness, "post")
 
         lines.append("reset_timestep 0")
@@ -399,12 +738,28 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
         lines.append("min_style {}".format(min_style))
         lines.append("minimize {}".format(min_criteria))
 
+        append_kill_step("PostMin", lines)
+
         if has_freeze_post:
             lines.append("unfix freeze_interior_post")
             
+        if is_constrained:
+            lines.append("# Remove harmonic walls before export to prevent unphysical forces in output")
+            for i in active_dirs:
+                d = dir_labels[i]
+                lines.append("unfix f_wall_h_{}lo".format(d))
+                lines.append("unfix f_wall_h_{}hi".format(d))
+
+        append_export(post_path_lmp, True, 'post')
+
+    if kill_dist is not None:
         lines.append("")
-        lines.append("write_data {} nocoeff".format(post_path_lmp))
-        lines.append("")
+        summary_expr = "STRAY ATOM SUMMARY: "
+        parts = []
+        if do_pre:   parts.append("PreMin=${n_stray_PreMin}")
+        if do_equil: parts.append("Equil=${n_stray_Equilibration}")
+        if do_post:  parts.append("PostMin=${n_stray_PostMin}")
+        lines.append("print \"{}{} | Total=${{n_total_stray_deleted}} atoms removed.\"".format(summary_expr, ", ".join(parts)))
 
     return "\n".join(lines)
 
@@ -454,106 +809,113 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
     if script_dir and not os.path.exists(script_dir):
         os.makedirs(script_dir)
 
-    is_cluster = params.get('lammps_execution_mode', 'local').lower() == 'slurm'
+    exec_mode = params.get('lammps_execution_mode', 'local').lower()
+    is_cluster = exec_mode in ('slurm', 'cluster')
+    is_manual = exec_mode == 'manual'
 
-    if is_cluster:
-        # Cluster execution branch
-        print("-" * 35 + " CLUSTER RUN PREPARATION " + "-" * 35)
+    if is_cluster or is_manual:
+        # Cluster or Manual execution branch
+        mode_label = "CLUSTER" if is_cluster else "MANUAL"
+        print("-" * 35 + " {} RUN PREPARATION ".format(mode_label) + "-" * 35)
 
-        cluster_dir = output_file_base + ".cluster"
-        if not os.path.exists(cluster_dir):
-            os.makedirs(cluster_dir)
+        if is_cluster:
+            cluster_dir = output_file_base + ".cluster"
+            if not os.path.exists(cluster_dir):
+                os.makedirs(cluster_dir)
 
-        # 1. Copy data file to cluster dir
-        shutil.copy2(intermediate_data_path, os.path.join(cluster_dir, os.path.basename(intermediate_data_path)))
-        
-        # 2. Copy potential file if needed
-        potential_file = params.get('lammps_potential_file')
-        if potential_file and os.path.exists(potential_file):
-            shutil.copy2(potential_file, os.path.join(cluster_dir, os.path.basename(potential_file)))
-
-        # 3. Write input script
-        script_filename = os.path.basename(output_file_base) + "_preprocess.in"
-        script_path_cluster = os.path.join(cluster_dir, script_filename)
-        with open(script_path_cluster, "w", newline='\n') as f:
-            f.write(script_content)
-
-        # 4. Generate .job file
-        job_filename = os.path.basename(output_file_base) + ".job"
-        job_path = os.path.join(cluster_dir, job_filename)
-        
-        job_lines = [
-            params.get('lammps_cluster_header', '#!/bin/bash\n#SBATCH --time=24:00:00'),
-            "",
-            "input_file=$1",
-            "if [ -z \"$input_file\" ]; then echo 'Error: No input file specified'; exit 1; fi",
-            "SIM_DIR=$(dirname \"$input_file\")",
-            "cd \"$SIM_DIR\"",
-            "",
-            "{} {} -in \"$(basename \"$input_file\")\" -log none".format(
-                params.get('lammps_cluster_srun_cmd', 'srun'),
-                params.get('lammps_cluster_lammps_cmd', 'lmp')
-            ),
-            "echo \"Simulation Completed.\""
-        ]
-        job_lines = [line for line in job_lines if line] # Remove empty modules if any
-        
-        with open(job_path, "w", newline='\n') as f:
-            f.write("\n".join(job_lines))
-
-        sh_filename = "submit.sh"
-        sh_path = os.path.join(cluster_dir, sh_filename)
-        sh_lines = [
-            "#!/bin/bash",
-            "sbatch {} {}".format(job_filename, script_filename)
-        ]
-        with open(sh_path, "w", newline='\n') as f:
-            f.write("\n".join(sh_lines))
-        
-        # Change file permissions for Unix compatibility
-        try:
-            os.chmod(job_path, 0o755)
-            os.chmod(sh_path, 0o755)
-        except:
-            pass
+            # 1. Copy data file to cluster dir
+            shutil.copy2(intermediate_data_path, os.path.join(cluster_dir, os.path.basename(intermediate_data_path)))
             
-        print("Cluster files generated successfully in:")
-        print("  {}".format(cluster_dir))
-        print("Please copy this folder to your cluster, navigate into it via terminal, and execute:")
-        print("  chmod 755 *; ./submit.sh")
-        print("When finished, copy the resulting .data files back to:")
-        print("  {}".format(os.path.dirname(final_data_path) or "."))
-        print("Waiting for cluster run to finish...")
+            # 2. Copy potential file if needed
+            potential_file = params.get('lammps_potential_file')
+            if potential_file and os.path.exists(potential_file):
+                shutil.copy2(potential_file, os.path.join(cluster_dir, os.path.basename(potential_file)))
 
-        # Wait loop (similar to bridge_setup.jl / merge script)
+            # 3. Write input script (Unix line endings)
+            script_filename = os.path.basename(output_file_base) + "_preprocess.in"
+            script_path_cluster = os.path.join(cluster_dir, script_filename)
+            with open(script_path_cluster, "w", newline='\n') as f:
+                f.write(script_content)
+
+            # 4. Generate .job file
+            job_filename = os.path.basename(output_file_base) + ".job"
+            job_path = os.path.join(cluster_dir, job_filename)
+            
+            job_lines = [
+                params.get('lammps_cluster_header', '#!/bin/bash\n#SBATCH --time=24:00:00'),
+                "",
+                "input_file=$1",
+                "if [ -z \"$input_file\" ]; then echo 'Error: No input file specified'; exit 1; fi",
+                "SIM_DIR=$(dirname \"$input_file\")",
+                "cd \"$SIM_DIR\"",
+                "",
+                "{} {} -in \"$(basename \"$input_file\")\" -log none".format(
+                    params.get('lammps_cluster_srun_cmd', 'srun'),
+                    params.get('lammps_cluster_lammps_cmd', 'lmp')
+                ),
+                "echo \"Simulation Completed.\""
+            ]
+            job_lines = [line for line in job_lines if line]
+            
+            with open(job_path, "w", newline='\n') as f:
+                f.write("\n".join(job_lines))
+
+            sh_filename = "submit.sh"
+            sh_path = os.path.join(cluster_dir, sh_filename)
+            sh_lines = ["#!/bin/bash", "sbatch {} {}".format(job_filename, script_filename)]
+            with open(sh_path, "w", newline='\n') as f:
+                f.write("\n".join(sh_lines))
+            
+            # Change file permissions for Unix compatibility
+            try:
+                os.chmod(job_path, 0o755)
+                os.chmod(sh_path, 0o755)
+            except:
+                pass
+                
+            print("Cluster files generated in: {}".format(cluster_dir))
+            print("Instruction: Copy folder to cluster, then: chmod 755 *; ./submit.sh")
+            print("When finished, copy results back to: {}".format(os.path.dirname(final_data_path) or "."))
+            wait_target = os.path.join(cluster_dir, os.path.basename(final_data_path))
+        else:
+            # Manual setup
+            with open(script_path, "w") as f:
+                f.write(script_content)
+            print("LAMMPS input script written to: {}".format(script_path))
+            print("Instruction: Execute manually via: {} -in {} -log none".format(lammps_local_command, os.path.basename(script_path)))
+            wait_target = final_data_path
+
+        print("Waiting for {} run to finish...".format(mode_label.lower()))
+
+        # Unified Wait loop
         wait_start = time.time()
         expected_file = os.path.basename(final_data_path)
-        cluster_file_path = os.path.join(cluster_dir, expected_file)
-        
-        while not os.path.exists(final_data_path) and not os.path.exists(cluster_file_path):
+        while not os.path.exists(final_data_path) and not (is_cluster and os.path.exists(wait_target)):
             elapsed = int(time.time() - wait_start)
             dots = "." * ((elapsed % 3) + 1)
             sys.stdout.write("\r  [Elapsed: {}s] Waiting for {} {:<3}".format(elapsed, expected_file, dots))
             sys.stdout.flush()
             time.sleep(1)
-                
+        
         total_wait = int(time.time() - wait_start)
         
-        files_synced = False
-        if not os.path.exists(final_data_path):
+        if is_cluster and not os.path.exists(final_data_path):
             # If the files are NOT in the main folder, move them from the cluster folder
             data_pattern = os.path.join(cluster_dir, os.path.basename(output_file_base) + "*.data")
+            files_moved = False
             for src_path in glob.glob(data_pattern):
                 dst_path = os.path.join(os.path.dirname(final_data_path) or ".", os.path.basename(src_path))
                 if os.path.exists(dst_path):
                     os.remove(dst_path)
                 shutil.move(src_path, dst_path)
-                files_synced = True
-            
-        msg = "Cluster output found and moved!" if files_synced else "Cluster output found!"
+                files_moved = True
+            msg = "Output found and moved!" if files_moved else "Output found!"
+        else:
+            msg = "Output found!"
+
         sys.stdout.write("\r  [Elapsed: {}s] {} Proceeding.                        \n".format(total_wait, msg))
         sys.stdout.flush()
-        print("-" * 35 + " CLUSTER RUN PREPARATION END " + "-" * 35 + "\n")
+        print("-" * 35 + " {} RUN PREPARATION END ".format(mode_label) + "-" * 35 + "\n")
         return final_data_path
 
     # Local execution branch

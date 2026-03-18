@@ -63,16 +63,23 @@ lammps_local_command = params.get('lammps_local_command', 'lmp')
 lammps_potential_file = params.get('lammps_potential_file')
 lammps_units = params.get('lammps_units', 'lj')
 lammps_min_style = params.get('lammps_min_style', 'fire')
-lammps_min_criteria = params.get('lammps_min_criteria', '0.0 1e-6 1000 20000')
+lammps_min_criteria = params.get('lammps_min_criteria', '0.0 1e-6 10000 20000')
 lammps_min_thickness = params.get('lammps_min_thickness', 'bridge')
-lammps_pressure_bridge = params.get('lammps_pressure_bridge', False)
-lammps_pressure_target = params.get('lammps_pressure_target', 1.0)
+lammps_pressure_target = params.get('lammps_pressure_target', None)
+lammps_fixed_boun_extension = params.get('lammps_fixed_boun_extension', None)
 lammps_equilibration = params.get('lammps_equilibration', False)
 lammps_equil_steps = params.get('lammps_equil_steps')
 lammps_equil_timestep = params.get('lammps_equil_timestep')
 lammps_equil_temp = params.get('lammps_equil_temp')
 lammps_equil_damp = params.get('lammps_equil_damp', 100)
 lammps_equil_thickness = params.get('lammps_equil_thickness', None)
+lammps_export_fixed_boundary = params.get('lammps_export_fixed_boundary', False)
+lammps_neutralize_dipole = params.get('lammps_neutralize_dipole', False)
+lammps_kill_stray_distance = params.get('lammps_kill_stray_distance', None)
+lammps_execution_mode = params.get('lammps_execution_mode', 'local')
+lammps_cluster_srun_cmd = params.get('lammps_cluster_srun_cmd', 'srun')
+lammps_cluster_lammps_cmd = params.get('lammps_cluster_lammps_cmd', 'lmp')
+lammps_cluster_header = params.get('lammps_cluster_header')
 
 lammps_file = params['lammps_file']
 output_file = params['output_file']
@@ -1112,7 +1119,7 @@ def run_anchor_cut_process():
             # Build params dict for the preprocessing module
             lammps_params = {
                 'lammps_local_command': lammps_local_command,
-                'lammps_execution_mode': params.get('lammps_execution_mode', 'local'),
+                'lammps_execution_mode': lammps_execution_mode,
                 'lammps_units': lammps_units,
                 'lammps_minimization': lammps_minimization,
                 'lammps_min_style': lammps_min_style,
@@ -1125,8 +1132,12 @@ def run_anchor_cut_process():
                 'lammps_equil_damp': lammps_equil_damp,
                 'lammps_equil_thickness': lammps_equil_thickness,
                 'lammps_potential_file': lammps_potential_file,
-                'lammps_pressure_bridge': lammps_pressure_bridge,
+                'lammps_pressure_bridge': lammps_pressure_target is not None,
                 'lammps_pressure_target': lammps_pressure_target,
+                'lammps_fixed_boun_extension': lammps_fixed_boun_extension,
+                'lammps_export_fixed_boundary': lammps_export_fixed_boundary,
+                'lammps_neutralize_dipole': lammps_neutralize_dipole,
+                'lammps_kill_stray_distance': lammps_kill_stray_distance,
                 'domain_min_coords': domain_min_coords,
                 'domain_max_coords': domain_max_coords,
                 'bridge_thickness': bridge_thickness,
