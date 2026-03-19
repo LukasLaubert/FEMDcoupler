@@ -147,6 +147,7 @@ def _parse_inp_file(filepath):
     nodes, elements, elsets = {}, {}, {}
     in_node_section, in_element_section, in_elset_section = False, False, False
     current_elset_name = None
+    current_elem_type = None
     elset_generate_mode = False
 
     with open(filepath, 'r') as f:
@@ -163,6 +164,11 @@ def _parse_inp_file(filepath):
                     in_node_section = True
                 elif lowered_line.startswith('*element'):
                     in_element_section = True
+                    match = re.search(r'type=([a-zA-Z0-9_]+)', stripped, re.IGNORECASE)
+                    if match:
+                        current_elem_type = match.group(1).upper()
+                    else:
+                        current_elem_type = None
                 elif lowered_line.startswith('*elset'):
                     in_elset_section = True
                     # Check for generate parameter
@@ -180,7 +186,10 @@ def _parse_inp_file(filepath):
             if in_node_section:
                 parts = [p.strip() for p in stripped.split(',')]
                 try:
-                    nodes[int(parts[0])] = [float(p) for p in parts[1:4]]
+                    if len(parts) >= 4:
+                        nodes[int(parts[0])] = [float(p) for p in parts[1:4]]
+                    elif len(parts) == 3:
+                        nodes[int(parts[0])] = [float(parts[1]), float(parts[2])]
                 except ValueError:
                     pass
             elif in_element_section:
@@ -188,7 +197,10 @@ def _parse_inp_file(filepath):
                 try:
                     elem_id = int(parts[0])
                     elem_nodes = [int(p) for p in parts[1:] if p]
-                    elem_type = 'C3D8' if len(elem_nodes) == 8 else 'C3D4' if len(elem_nodes) == 4 else 'C3D6' if len(elem_nodes) == 6 else None
+                    if current_elem_type:
+                        elem_type = current_elem_type
+                    else:
+                        elem_type = 'C3D8' if len(elem_nodes) == 8 else 'C3D4' if len(elem_nodes) == 4 else 'C3D6' if len(elem_nodes) == 6 else None
                     elements[elem_id] = {'type': elem_type, 'nodes': elem_nodes}
                 except ValueError:
                     pass
@@ -212,7 +224,9 @@ def _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names):
     EDGE_CONNECTIVITY = {
         'C3D8': [(0,1), (1,2), (2,3), (3,0), (4,5), (5,6), (6,7), (7,4), (0,4), (1,5), (2,6), (3,7)],
         'C3D6': [(0,1), (1,2), (2,0), (3,4), (4,5), (5,3), (0,3), (1,4), (2,5)],
-        'C3D4': [(0,1), (1,2), (2,0), (0,3), (1,3), (2,3)]
+        'C3D4': [(0,1), (1,2), (2,0), (0,3), (1,3), (2,3)],
+        'CPE4': [(0,1), (1,2), (2,3), (3,0)],
+        'CPE3': [(0,1), (1,2), (2,0)]
     }
     
     relevant_elems = set()
@@ -335,6 +349,31 @@ def run_femd_merger():
         print("Using MD data file: {}".format(datafile_path))
         print("Using FE inp file:  {}".format(inpfile_path))
         
+        fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
+        is_burrito = params.get('circular_burrito_radius') is not None
+        
+        if fe_dimensionality == '2d':
+            if is_burrito:
+                dropped_axis = params['pbc_direction'] - 1
+            else:
+                dropped_axis = None
+                for i in range(3):
+                    if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                        dropped_axis = i
+                        break
+            kept_axes = [0, 1, 2]
+            if dropped_axis is not None:
+                kept_axes.remove(dropped_axis)
+                ax_char = ['x', 'y', 'z'][dropped_axis]
+                if params.get('lammps_original_box_bounds'):
+                    dropped_center = (params['lammps_original_box_bounds'][ax_char+'lo'] + params['lammps_original_box_bounds'][ax_char+'hi']) / 2.0
+                else: 
+                    dropped_center = 0.0
+            else:
+                dropped_axis = 2
+                kept_axes = [0, 1]
+                dropped_center = 0.0
+
         all_nodes, all_elements, all_sets = _parse_inp_file(inpfile_path)
         fe_nodes, fe_edges = _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names)
         print("Extracted {} nodes and {} edges from FE grid.".format(len(fe_nodes), len(fe_edges)))
@@ -362,6 +401,14 @@ def run_femd_merger():
             new_atom_id = max_atom_id + i + 1
             fe_node_id_to_new_atom_id[fe_node_id] = new_atom_id
             coords = all_nodes[fe_node_id]
+            
+            if fe_dimensionality == '2d':
+                coords_3d = [0.0, 0.0, 0.0]
+                coords_3d[kept_axes[0]] = coords[0]
+                coords_3d[kept_axes[1]] = coords[1]
+                coords_3d[dropped_axis] = dropped_center
+                coords = coords_3d
+                
             new_atoms.append(_create_fe_atom_line(new_atom_id, fe_atom_type, coords, lammps_data.atom_style_info, template_parts))
             if has_original_velocities:
                 new_velocities.append("{} 0.0 0.0 0.0".format(new_atom_id))

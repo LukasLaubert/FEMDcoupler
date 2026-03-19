@@ -9,18 +9,19 @@ class ParamConfig:
     
     # --- PATH & FILE HANDLING ----
     lammps_file = "../equilSystems/silica_quench026_100x100x50_5.data"  # specify a file name with (optional) a path; if "None" (without ""), uses first file with ".data" extension in current path. Also supports lists ["sys1.data", "sys2.data"] or wildcards "sys*.data" for parallel execution of multiple data files.
-    output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
+    output_file = "../silica_burrito/silica_q026_100x100x50_bur1"
     generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
     extra_setup_folder = True       # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
-    skip_abaqus_GUI = False         # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
+    skip_abaqus_GUI = False          # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
 
     # --- FE GEOMETRY PARAMETERS ---
+    fe_dimensionality = "2d"       # "3d" (default) or "2d"; in 2D mode, the axis with None bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
     # (a) Rectangular FE systam: set 'circular_burrito_radius = None' below to use
-    domain_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction)
-    domain_max_coords = [115, 460, None]  # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction)
+    domain_min_coords = [-115, -460, None]
+    domain_max_coords = [115, 460, None]
     # (b) Circular FE system
-    circular_burrito_radius = None  # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
-    pbc_direction = 2  # direction of periodic boundary conditions; 1: x, 2: y, 3: z
+    circular_burrito_radius = None
+    pbc_direction = 2
 
     # --- FE REGION & PARTITION PARAMETERS ---
     bridge_thickness = 12  # FE extends this much into MD box, creating the BD
@@ -32,9 +33,9 @@ class ParamConfig:
     bridge_cellset = True          # if True, BD is a seperate cell set; if False, BD is part of the FE cell set (and no separate BD cellset is created)
     have_padding = True            # if True, creates a padding layer of FE elements whereever there is no FE(/BD) layer (i.e. where we have PBCs in the MD system)
     
-    mesh_md_region = True          # if True, meshes the MD region as well
-    mesh_cutout_region = True      # if True, meshes the "empty" (cut/notch) region as well
-    have_iface = False             # if True, creates a nodeset at the boundary between the FE(/BD) and the pure MD partition
+    mesh_md_region = False          # if True, meshes the MD region as well
+    mesh_cutout_region = False      # if True, meshes the "empty" (cut/notch) region as well
+    have_iface = True             # if True, creates a nodeset at the boundary between the FE(/BD) and the pure MD partition
     
     dPBC_correction = True         # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
 
@@ -55,16 +56,17 @@ class ParamConfig:
     # - CUTOUT -
     # Defines a void/shape removed from the inside of the model.
     # Width defines the diameter of the ellipsoid (or side length) in that direction.
-    cut_width = [None, None, None]   # width of cut through the whole model in the specified plane(s) [x, y, z] | 0 will set the width to tol, negative value will be used similar to positive values | None means "no cut" in this plane, resulting in an infinite extension in this direction
-    cut_shift = [None, None, None]   # shift of the cut from the center in the direction of the specified plane [x, y, z] | None will be treated as 0 | can only be defined if a cut_width is defined in the respective direction
+    cut_width = [None, None, None]
+    cut_shift = [None, None, None]
 
     # - NOTCH -
     # Defines a cut starting from the outer surface/edge of the part.
-    notch_width = 10  # width of a centered notch along the specified plane (positive and negative values lead to same result; None means "no notch", function is skipped; 0 will result in width of tol)
-    notch_normal = 2  # normal direction of the plane where the notch is cut through; the cut is along that plane; 1: x, 2: y; 3: z
-    notch_plane = -1  # part's outer surface plane at which the notch starts to be cut through the whole part (cannot be equal to +/-notch_normal); 1: xhi, -1: xlo, 2: yhi, -2: ylo, 3: zhi, -3: zlo
-    notch_shift = 0  # shift perpendicular to the normal direction of the cut notch; "None" is interpreted as 0
-    notch_depth = None  # depth of the notch measured from outer notch_plane FE surface (going inside the part no matter if positive or negative); "None" specifies that the notch ranges until the middle of the MD region
+    notch_width = 10
+    notch_normal = 2
+    notch_plane = -1
+    notch_shift = 0
+    notch_depth = None
+      # depth of the notch measured from outer notch_plane FE surface (going inside the part no matter if positive or negative); "None" specifies that the notch ranges until the middle of the MD region
 
 
     # --- LAMMPS PREPROCESSING (optional) ---
@@ -81,13 +83,13 @@ class ParamConfig:
     lammps_neutralize_dipole = True             # if True, automatically counteracts the global dipole moment in all nonperiodic/bridge directions by iteratively shifting external anions prior to minimizations & equilibration
 
     # - Minimization -
-    lammps_minimization = "dual"                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion
+    lammps_minimization = False                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion
     lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
     lammps_min_criteria = "0.0 1e-8 10000 100000"  # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
     lammps_min_thickness = None              # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
-    lammps_equilibration = True                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
+    lammps_equilibration = False                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
     lammps_equil_steps = 10000                  # number of time steps to run for equilibration
     lammps_equil_timestep = 0.0016               # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble

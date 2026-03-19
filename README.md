@@ -6,8 +6,8 @@ The workflow is orchestrated through a series of Python scripts that use Abaqus 
 
 ## Features
 
-- **FE & MD Model Generation**: Prepares 3D models with a central MD region integrated into a surrounding FE continuum based on a single LAMMPS data file. Supports both rectangular and cylindrical FE domains.
-- **Meshing**: Generates a 3D hexahedral mesh. The mesh density is configurable and adapts to the geometry specified and given by the LAMMPS data file.
+- **FE & MD Model Generation**: Prepares models with a central MD region integrated into a surrounding FE continuum based on a single LAMMPS data file. Supports both rectangular and cylindrical FE domains as well as 3D and true 2D FE meshes.
+- **Meshing**: Generates a 3D hexahedral or 2D quadrilateral-dominated mesh. In 2D mode, a planar mesh is generated along the two active axes and translated into the native 3D spatial orientation. The mesh density is configurable and adapts to the geometry specified and given by the LAMMPS data file.
 - **Fracture Mechanics**: Optionally introduces pre-cracks into the model.
     - **Notches**: Create notches starting from the outer surface/edge with configurable width, depth, and orientation.
     - **Cutouts**: Insert internal voids or channels (elliptical or cuboid) through the entire model.

@@ -105,6 +105,32 @@ domain_max_coords = params['domain_max_coords']
 circular_burrito_radius = params['circular_burrito_radius']
 pbc_direction = params['pbc_direction']
 
+fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
+
+dropped_axis = None
+kept_axes = [0, 1, 2] # x, y, z indices
+if fe_dimensionality == '2d':
+    if circular_burrito_radius is not None:
+        dropped_axis = pbc_direction - 1
+    else:
+        nones = [i for i, v in enumerate(domain_min_coords) if v is None]
+        if len(nones) != 1:
+            raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None. Found: {}".format(nones))
+        dropped_axis = nones[0]
+    kept_axes.remove(dropped_axis)
+
+def map_3d_to_2d(coords_3d):
+    """Maps a 3D coordinate list/tuple to a 2D Abaqus coordinate tuple based on the dropped axis."""
+    return (coords_3d[kept_axes[0]], coords_3d[kept_axes[1]])
+
+def map_2d_to_3d(coords_2d, dropped_axis_val=0.0):
+    """Maps a 2D Abaqus coordinate tuple back to a 3D coordinate list."""
+    coords_3d = [0.0, 0.0, 0.0]
+    coords_3d[kept_axes[0]] = coords_2d[0]
+    coords_3d[kept_axes[1]] = coords_2d[1]
+    coords_3d[dropped_axis] = dropped_axis_val
+    return coords_3d
+
 bridge_thickness = params['bridge_thickness']
 default_mesh_size = params['default_mesh_size']
 tol = params['tol']
@@ -132,6 +158,9 @@ notch_normal = params['notch_normal']
 notch_plane = params['notch_plane']
 notch_shift = params['notch_shift']
 notch_depth = params['notch_depth']
+
+if fe_dimensionality == '2d' and notch_width is not None and (notch_normal - 1) == dropped_axis:
+    raise ValueError("Cannot place a notch along the dropped 2D axis (notch_normal = {}).".format(notch_normal))
 
 # Convert unicode from JSON to standard strings for Abaqus API
 output_file = params['output_file'].encode('utf-8') if sys.version_info[0] < 3 else params['output_file']
@@ -454,6 +483,66 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
     if part_name_str in model_obj.parts:
         print("  Part '{}' already exists. Deleting and recreating.".format(part_name_str))
         del model_obj.parts[part_name_str]
+
+    if fe_dimensionality == '2d':
+        part_obj = model_obj.Part(name=part_name_str, dimensionality=TWO_D_PLANAR, type=DEFORMABLE_BODY)
+        
+        axes_chars = ['x', 'y', 'z']
+        ax1_idx, ax2_idx = kept_axes[0], kept_axes[1]
+        ax1_char, ax2_char = axes_chars[ax1_idx], axes_chars[ax2_idx]
+        
+        min1, max1 = overall_bounds_dict[ax1_char+'_min'], overall_bounds_dict[ax1_char+'_max']
+        min2, max2 = overall_bounds_dict[ax2_char+'_min'], overall_bounds_dict[ax2_char+'_max']
+        
+        sketch_name = '{}_profile'.format(part_name_str)
+        if sketch_name in model_obj.sketches: del model_obj.sketches[sketch_name]
+        
+        max_dim = max(abs(max1-min1), abs(max2-min2), 1.0) * 1.5
+        s = model_obj.ConstrainedSketch(name=sketch_name, sheetSize=max_dim)
+        
+        if circular_burrito_radius is not None:
+            print("  Creating 2D circular planar part (radius={:.4f}).".format(circular_burrito_radius))
+            cx = (min1 + max1) / 2.0
+            cy = (min2 + max2) / 2.0
+            s.CircleByCenterPerimeter(center=(cx, cy), point1=(cx + circular_burrito_radius, cy))
+        else:
+            print("  Creating 2D rectangular planar part.")
+            s.rectangle(point1=(min1, min2), point2=(max1, max2))
+            
+        part_obj.BaseShell(sketch=s)
+        del model_obj.sketches[sketch_name]
+        print("  Base 2D part created.")
+        
+        if part_obj.faces:
+            print("  Applying partitions to 2D part using sketched lines...")
+            sketch_part_name = '{}_partitions'.format(part_name_str)
+            s_part = model_obj.ConstrainedSketch(name=sketch_part_name, sheetSize=max_dim)
+            
+            lines_drawn = 0
+            for coord in physical_partition_coords_dict[ax1_char][1:-1]:
+                s_part.Line(point1=(coord, min2 - max_dim), point2=(coord, max2 + max_dim))
+                lines_drawn += 1
+            for coord in physical_partition_coords_dict[ax2_char][1:-1]:
+                s_part.Line(point1=(min1 - max_dim, coord), point2=(max1 + max_dim, coord))
+                lines_drawn += 1
+                
+            if lines_drawn > 0:
+                print("  Partitioning face with {} sketched lines...".format(lines_drawn))
+                try:
+                    part_obj.PartitionFaceBySketch(faces=part_obj.faces, sketch=s_part)
+                except Exception as e:
+                    print("    ERROR: PartitionFaceBySketch failed. Err: {}".format(e))
+            else:
+                print("  No internal 2D partitions needed.")
+            if sketch_part_name in model_obj.sketches: del model_obj.sketches[sketch_part_name]
+            print("  Part '{}' has {} faces after partitioning.".format(part_obj.name, len(part_obj.faces)))
+        else:
+            print("  WARNING: Base 2D part resulted in no faces. Skipping partitioning.")
+            raise RuntimeError("Base 2D part creation resulted in zero faces.")
+            
+        return part_obj
+
+    # --- 3D GEOMETRY ---
     part_obj = model_obj.Part(name=part_name_str, dimensionality=THREE_D, type=DEFORMABLE_BODY)
 
     if circular_burrito_radius is not None:
@@ -475,28 +564,18 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
         sketch_center = (0, 0)
 
         if pbc_direction == 1: # X-axis cylinder (Plane YZ, Up Y)
-            # YZ Plane: Normal +X. Up +Y. Right is -Z.
-            # Local X (Right) -> Global -Z
-            # Local Y (Up)    -> Global Y
             origin = (pbc_ax_min, 0, 0)
             sketch_center = (-cz, cy) 
         elif pbc_direction == 2: # Y-axis cylinder (Plane XZ, Up Z)
-            # XZ Plane: Normal +Y. Up +Z. Right is -X.
-            # Local X (Right) -> Global -X
-            # Local Y (Up)    -> Global Z
             origin = (0, pbc_ax_min, 0)
             sketch_center = (-cx, cz)
         elif pbc_direction == 3: # Z-axis cylinder (Plane XY, Up Y)
-            # XY Plane: Normal +Z. Up +Y. Right is +X.
-            # Local X (Right) -> Global X
-            # Local Y (Up)    -> Global Y
             origin = (0, 0, pbc_ax_min)
             sketch_center = (cx, cy)
 
         temp_plane = part_obj.DatumPlaneByPrincipalPlane(principalPlane=sketch_plane, offset=pbc_ax_min)
         temp_axis = part_obj.DatumAxisByPrincipalAxis(principalAxis=sketch_up_axis)
         
-        # Note: Using RIGHT orientation assumes standard Abaqus plane conventions
         transform = part_obj.MakeSketchTransform(sketchPlane=part_obj.datums[temp_plane.id], sketchUpEdge=part_obj.datums[temp_axis.id],
                                                  sketchPlaneSide=SIDE1, sketchOrientation=RIGHT, origin=origin)
                                                  
@@ -622,25 +701,36 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
     md_ylo, md_yhi = md_iface_bounds['ylo'], md_iface_bounds['yhi']
     md_zlo, md_zhi = md_iface_bounds['zlo'], md_iface_bounds['zhi']
 
-    empty_cells, md_cells, fe_cells, pad_cells = [], [], [], []
+    empty_items, md_items, fe_items, pad_items = [], [], [], []
     
-    if not part_obj.cells:
-        print("  ERROR: Part '{}' has no cells for set creation.".format(part_obj.name)); return
+    is_2d = fe_dimensionality == '2d'
+    items_to_classify = part_obj.faces if is_2d else part_obj.cells
+
+    if not items_to_classify:
+        print("  ERROR: Part '{}' has no {} for set creation.".format(part_obj.name, 'faces' if is_2d else 'cells'))
+        return
 
     is_cut_globally_active = any(ct is not None for ct in in_cut_width)
     is_notch_globally_active = in_notch_width is not None
     user_min_map = {'x': domain_min_coords[0], 'y': domain_min_coords[1], 'z': domain_min_coords[2]}
     user_max_map = {'x': domain_max_coords[0], 'y': domain_max_coords[1], 'z': domain_max_coords[2]}
-    
+
     if circular_burrito_radius is not None:
         axes = ['x', 'y', 'z']
         pbc_axis = axes[pbc_direction - 1]
         user_min_map[pbc_axis], user_max_map[pbc_axis] = None, None
 
     # --- ROBUST CLASSIFICATION LOOP ---
-    for cell_to_classify in part_obj.cells:
-        point_inside = cell_to_classify.pointOn[0]
-        cx, cy, cz = point_inside[0], point_inside[1], point_inside[2]
+    for item_to_classify in items_to_classify:
+        point_inside = item_to_classify.pointOn[0]
+        
+        if is_2d:
+            ax_chars = ['x', 'y', 'z']
+            dropped_center = (lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'lo'] + lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'hi']) / 2.0
+            coords_3d = map_2d_to_3d((point_inside[0], point_inside[1]), dropped_axis_val=dropped_center)
+            cx, cy, cz = coords_3d
+        else:
+            cx, cy, cz = point_inside[0], point_inside[1], point_inside[2]
 
         # 1. Check for EMPTY cells (cuts/notches) first.
         is_empty = False
@@ -651,7 +741,7 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
             if is_centroid_in_notch_region(cx, cy, cz, overall_part_bounds_for_empty_check, in_notch_width, in_notch_normal-1, in_notch_plane, in_notch_shift, in_notch_depth, tol_set):
                 is_empty = True
         if is_empty:
-            empty_cells.append(cell_to_classify)
+            empty_items.append(item_to_classify)
             continue
 
         # 2. Check for MD cells.
@@ -659,7 +749,7 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
                          md_ylo - tol_set <= cy <= md_yhi + tol_set and
                          md_zlo - tol_set <= cz <= md_zhi + tol_set)
         if is_in_pure_md:
-            md_cells.append(cell_to_classify)
+            md_items.append(item_to_classify)
             continue
 
         # 3. Classify remaining cells as PAD or FE. The bridge region is initially part of FE.
@@ -678,13 +768,14 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
             else:
                 coords = [cx, cy, cz]
                 for ax_idx, ax_char in enumerate(['x', 'y', 'z']):
+                    if is_2d and ax_idx == dropped_axis: continue
                     if user_min_map[ax_char] is None and coords[ax_idx] < boun_set_bounds[ax_char+'_min'] - tol_set: is_pad = True; break
                     if user_max_map[ax_char] is None and coords[ax_idx] > boun_set_bounds[ax_char+'_max'] + tol_set: is_pad = True; break
         
         if is_pad:
-            pad_cells.append(cell_to_classify)
+            pad_items.append(item_to_classify)
         else:
-            fe_cells.append(cell_to_classify)
+            fe_items.append(item_to_classify)
 
     # Create the sets from the classified lists.
     if 'EMPTY' in part_obj.sets: del part_obj.sets['EMPTY']
@@ -693,63 +784,125 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
     if 'PAD' in part_obj.sets: del part_obj.sets['PAD']
     if 'BD' in part_obj.sets: del part_obj.sets['BD'] # Always remove old BD set
 
-    if empty_cells: part_obj.Set(cells=part_module.CellArray(cells=empty_cells), name='EMPTY'); print("  Created Part set 'EMPTY' ({} cells)".format(len(empty_cells)))
-    else: print("  No cells classified as EMPTY.")
-    if md_cells: part_obj.Set(cells=part_module.CellArray(cells=md_cells), name='MD'); print("  Created Part set 'MD' ({} cells)".format(len(md_cells)))
-    else: print("  No cells classified as MD.")
-    if fe_cells: part_obj.Set(cells=part_module.CellArray(cells=fe_cells), name='FE'); print("  Created Part set 'FE' ({} cells)".format(len(fe_cells)))
-    else: print("  No cells classified as FE.")
-    if pad_cells: part_obj.Set(cells=part_module.CellArray(cells=pad_cells), name='PAD'); print("  Created Part set 'PAD' ({} cells)".format(len(pad_cells)))
-    else: print("  No cells classified as PAD.")
+    def _create_set(items, name_str):
+        if items:
+            if is_2d: part_obj.Set(faces=part_module.FaceArray(faces=items), name=name_str)
+            else: part_obj.Set(cells=part_module.CellArray(cells=items), name=name_str)
+            print("  Created Part set '{}' ({} {})".format(name_str, len(items), 'faces' if is_2d else 'cells'))
+        else:
+            print("  No {} classified as {}.".format('faces' if is_2d else 'cells', name_str))
+
+    _create_set(empty_items, 'EMPTY')
+    _create_set(md_items, 'MD')
+    _create_set(fe_items, 'FE')
+    _create_set(pad_items, 'PAD')
 
 def create_bd_element_set(part_obj, lammps_original_box_bounds, tol_set):
-    """Creates a BD cell set by finding all cells fully inside the LAMMPS box."""
-    print("\nCreating 'BD' cell set based on 'fully covered' cells...")
-    if 'FE' not in part_obj.sets or not part_obj.sets['FE'].cells:
-        print("  'FE' set has no cells. Cannot create 'BD' set.")
+    """Creates a BD cell/face set by finding all cells (or faces in 2D) fully inside the LAMMPS box."""
+    print("\nCreating 'BD' set based on 'fully covered' items...")
+    is_2d = fe_dimensionality == '2d'
+    if 'FE' not in part_obj.sets or (not is_2d and not part_obj.sets['FE'].cells) or (is_2d and not part_obj.sets['FE'].faces):
+        print("  'FE' set has no items. Cannot create 'BD' set.")
         return
     
     l_xlo, l_xhi = lammps_original_box_bounds['xlo'], lammps_original_box_bounds['xhi']
     l_ylo, l_yhi = lammps_original_box_bounds['ylo'], lammps_original_box_bounds['yhi']
     l_zlo, l_zhi = lammps_original_box_bounds['zlo'], lammps_original_box_bounds['zhi']
     
-    bd_cells = []
-    fe_cells = []
+    bd_items = []
+    fe_items = []
     
-    # Iterate over Cells to create Geometry Sets (which auto-generate Node Sets)
-    all_fe_cells = part_obj.sets['FE'].cells
+    all_fe_items = part_obj.sets['FE'].faces if is_2d else part_obj.sets['FE'].cells
     
-    for cell in all_fe_cells:
-        # Check geometric inclusion using the cell's representative point
-        p = cell.pointOn[0]
+    for item in all_fe_items:
+        p = item.pointOn[0]
         nx, ny, nz = p[0], p[1], p[2]
-        
+        if is_2d:
+            dropped_center = (lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'lo'] + lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'hi']) / 2.0
+            nx, ny, nz = map_2d_to_3d((nx, ny), dropped_axis_val=dropped_center)
+            
         if (l_xlo - tol_set <= nx <= l_xhi + tol_set and
             l_ylo - tol_set <= ny <= l_yhi + tol_set and
             l_zlo - tol_set <= nz <= l_zhi + tol_set):
-            bd_cells.append(cell)
+            bd_items.append(item)
         else:
-            fe_cells.append(cell)
+            fe_items.append(item)
             
-    # Create new BD cell set
-    if bd_cells:
-        part_obj.Set(cells=part_module.CellArray(cells=bd_cells), name='BD')
-        print("  Created 'BD' cell set with {} cells.".format(len(bd_cells)))
+    # Create new BD set
+    if bd_items:
+        if is_2d: part_obj.Set(faces=part_module.FaceArray(faces=bd_items), name='BD')
+        else: part_obj.Set(cells=part_module.CellArray(cells=bd_items), name='BD')
+        print("  Created 'BD' set with {} items.".format(len(bd_items)))
     else:
-        print("  No fully covered cells found to create 'BD' set.")
+        print("  No fully covered items found to create 'BD' set.")
 
-    # Overwrite the old FE set with new FE cell set
+    # Overwrite the old FE set with new FE set
     if 'FE' in part_obj.sets:
         del part_obj.sets['FE']
         
-    if fe_cells:
-        part_obj.Set(cells=part_module.CellArray(cells=fe_cells), name='FE')
-        print("  Recreated 'FE' cell set with remaining {} cells.".format(len(fe_cells)))
+    if fe_items:
+        if is_2d: part_obj.Set(faces=part_module.FaceArray(faces=fe_items), name='FE')
+        else: part_obj.Set(cells=part_module.CellArray(cells=fe_items), name='FE')
+        print("  Recreated 'FE' set with remaining {} items.".format(len(fe_items)))
     else:
-        print("  No remaining cells for the 'FE' set.")
+        print("  No remaining items for the 'FE' set.")
 
 
 def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_bounds, tol_boun):
+    if fe_dimensionality == '2d':
+        print("\nCreating Part Outer Boundary Edge Sets (BOUN_...) for 2D '{}'...".format(part_obj.name))
+        if not part_obj.edges: print("  ERROR: Part '{}' has no edges.".format(part_obj.name)); return
+
+        axes_chars = ['x', 'y', 'z']
+        ax1_idx, ax2_idx = kept_axes[0], kept_axes[1]
+        ax1_char, ax2_char = axes_chars[ax1_idx], axes_chars[ax2_idx]
+
+        boun_min1, boun_max1 = boun_set_bounds[ax1_char+'_min'], boun_set_bounds[ax1_char+'_max']
+        boun_min2, boun_max2 = boun_set_bounds[ax2_char+'_min'], boun_set_bounds[ax2_char+'_max']
+
+        boundary_defs = {
+            'BOUN_{}lo'.format(ax1_char): ('xMin', boun_min1, 'xMax', boun_min1),
+            'BOUN_{}hi'.format(ax1_char): ('xMin', boun_max1, 'xMax', boun_max1),
+            'BOUN_{}lo'.format(ax2_char): ('yMin', boun_min2, 'yMax', boun_min2),
+            'BOUN_{}hi'.format(ax2_char): ('yMin', boun_max2, 'yMax', boun_max2)
+        }
+
+        pad_face_indices = set()
+        if 'PAD' in part_obj.sets:
+            for f in part_obj.sets['PAD'].faces: pad_face_indices.add(f.index)
+        has_pad = len(pad_face_indices) > 0
+
+        def get_filtered_edges(edges_sequence):
+            if not has_pad or not edges_sequence: return edges_sequence
+            filtered_list = []
+            for edge in edges_sequence:
+                owners = edge.getFaces()
+                if not owners: continue
+                all_owners_are_pad = True
+                for face_idx in owners:
+                    if face_idx not in pad_face_indices:
+                        all_owners_are_pad = False; break
+                if not all_owners_are_pad:
+                    filtered_list.append(edge)
+            if len(filtered_list) == len(edges_sequence): return edges_sequence
+            return part_module.EdgeArray(edges=filtered_list)
+
+        for set_name, (key_min, val_min, key_max, val_max) in boundary_defs.items():
+            if set_name in part_obj.sets: del part_obj.sets[set_name]
+            kwargs = {'xMin': -1e6, 'xMax': 1e6, 'yMin': -1e6, 'yMax': 1e6, 'zMin': -tol_boun, 'zMax': tol_boun}
+            kwargs[key_min] = val_min - tol_boun
+            kwargs[key_max] = val_max + tol_boun
+            edges_found = part_obj.edges.getByBoundingBox(**kwargs)
+            edges_found = get_filtered_edges(edges_found)
+            
+            if edges_found and len(edges_found) > 0:
+                part_obj.Set(edges=edges_found, name=set_name)
+                print("  Created Part set '{}' ({} edges)".format(set_name, len(edges_found)))
+            else:
+                print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
+        return
+
+    # --- 3D IMPLEMENTATION ---
     # Pre-compute PAD cell indices for fast filtering
     pad_cell_indices = set()
     if 'PAD' in part_obj.sets:
@@ -859,61 +1012,75 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
 
 def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset_flag, mesh_md_region_flag, mesh_cutout_region_flag):
     print("\nAssigning mesh controls and generating mesh for '{}'...".format(part_obj.name))
-    if not part_obj.cells: raise ValueError("Part '{}' has no cells to mesh.".format(part_obj.name))
+    is_2d = fe_dimensionality == '2d'
+    if is_2d and not part_obj.faces: raise ValueError("Part '{}' has no faces to mesh.".format(part_obj.name))
+    if not is_2d and not part_obj.cells: raise ValueError("Part '{}' has no cells to mesh.".format(part_obj.name))
 
-    meshed_region_cells_list = []
-    # Note: bridge cells are initially in 'FE' set before reclassification
-    if 'FE' in part_obj.sets and part_obj.sets['FE'].cells:
-        meshed_region_cells_list.extend(part_obj.sets['FE'].cells)
-        print("  FE region ({} cells) marked for meshing.".format(len(part_obj.sets['FE'].cells)))
+    meshed_region_items_list = []
+    def extract_items(set_obj):
+        return set_obj.faces if is_2d else set_obj.cells
 
-    if 'PAD' in part_obj.sets and part_obj.sets['PAD'].cells:
-        meshed_region_cells_list.extend(part_obj.sets['PAD'].cells)
-        print("  PAD region ({} cells) marked for meshing.".format(len(part_obj.sets['PAD'].cells)))
+    if 'FE' in part_obj.sets and extract_items(part_obj.sets['FE']):
+        meshed_region_items_list.extend(extract_items(part_obj.sets['FE']))
+        print("  FE region ({} items) marked for meshing.".format(len(extract_items(part_obj.sets['FE']))))
+
+    if 'PAD' in part_obj.sets and extract_items(part_obj.sets['PAD']):
+        meshed_region_items_list.extend(extract_items(part_obj.sets['PAD']))
+        print("  PAD region ({} items) marked for meshing.".format(len(extract_items(part_obj.sets['PAD']))))
 
     if mesh_md_region_flag:
-        if 'MD' in part_obj.sets and part_obj.sets['MD'].cells:
-            meshed_region_cells_list.extend(part_obj.sets['MD'].cells)
-            print("  MD region ({} cells) marked for meshing (mesh_md_region=True).".format(len(part_obj.sets['MD'].cells)))
+        if 'MD' in part_obj.sets and extract_items(part_obj.sets['MD']):
+            meshed_region_items_list.extend(extract_items(part_obj.sets['MD']))
+            print("  MD region ({} items) marked for meshing.".format(len(extract_items(part_obj.sets['MD']))))
 
     if mesh_cutout_region_flag:
-        if 'EMPTY' in part_obj.sets and part_obj.sets['EMPTY'].cells:
-            meshed_region_cells_list.extend(part_obj.sets['EMPTY'].cells)
-            print("  EMPTY region ({} cells) marked for meshing (mesh_cutout_region=True).".format(len(part_obj.sets['EMPTY'].cells)))
+        if 'EMPTY' in part_obj.sets and extract_items(part_obj.sets['EMPTY']):
+            meshed_region_items_list.extend(extract_items(part_obj.sets['EMPTY']))
+            print("  EMPTY region ({} items) marked for meshing.".format(len(extract_items(part_obj.sets['EMPTY']))))
 
-    if not meshed_region_cells_list:
-        print("  WARNING: No cells found in designated regions to mesh. Skipping mesh generation.")
+    if not meshed_region_items_list:
+        print("  WARNING: No items found in designated regions to mesh. Skipping mesh generation.")
         return
 
-    unique_cells_to_mesh = []
+    unique_items_to_mesh = []
     seen_indices = set()
-    for cell in meshed_region_cells_list:
-        if cell.index not in seen_indices:
-            unique_cells_to_mesh.append(cell)
-            seen_indices.add(cell.index)
+    for item in meshed_region_items_list:
+        if item.index not in seen_indices:
+            unique_items_to_mesh.append(item)
+            seen_indices.add(item.index)
 
-    if not unique_cells_to_mesh:
-        print("  WARNING: No unique cells found in designated regions to mesh after filtering. Skipping mesh generation.")
+    if not unique_items_to_mesh:
+        print("  WARNING: No unique items found to mesh. Skipping mesh generation.")
         return
 
-    all_meshed_cells_region = part_module.CellArray(cells=unique_cells_to_mesh)
+    all_meshed_region = part_module.FaceArray(faces=unique_items_to_mesh) if is_2d else part_module.CellArray(cells=unique_items_to_mesh)
 
-    elemType1 = mesh.ElemType(elemCode=C3D8, elemLibrary=STANDARD)
-    elemType2 = mesh.ElemType(elemCode=C3D6, elemLibrary=STANDARD)
-    elemType3 = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
-
-    part_obj.setElementType(regions=(all_meshed_cells_region,), elemTypes=(elemType1, elemType2, elemType3))
-    print("  Assigned C3D8/C3D6/C3D4 element types to meshed regions.")
+    if is_2d:
+        elemType1 = mesh.ElemType(elemCode=CPE4, elemLibrary=STANDARD)
+        elemType2 = mesh.ElemType(elemCode=CPE3, elemLibrary=STANDARD)
+        part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2))
+        print("  Assigned CPE4/CPE3 element types to meshed 2D regions.")
+    else:
+        elemType1 = mesh.ElemType(elemCode=C3D8, elemLibrary=STANDARD)
+        elemType2 = mesh.ElemType(elemCode=C3D6, elemLibrary=STANDARD)
+        elemType3 = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
+        part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2, elemType3))
+        print("  Assigned C3D8/C3D6/C3D4 element types to meshed 3D regions.")
+        
     try:
-        part_obj.setMeshControls(regions=all_meshed_cells_region, technique=SWEEP)
-        print("  Assigned SWEEP to meshed region cells.")
-    except AbaqusException as e_sweep: print("  WARNING: Failed to apply SWEEP mesh control to some/all meshed cells: {}. Using default.".format(e_sweep))
+        if is_2d:
+            part_obj.setMeshControls(regions=all_meshed_region, elemShape=QUAD_DOMINATED, technique=FREE)
+            print("  Assigned QUAD_DOMINATED/FREE to meshed region faces.")
+        else:
+            part_obj.setMeshControls(regions=all_meshed_region, technique=SWEEP)
+            print("  Assigned SWEEP to meshed region cells.")
+    except AbaqusException as e_meshc: print("  WARNING: Failed to apply mesh control: {}. Using default.".format(e_meshc))
 
     part_obj.seedPart(size=mesh_size_global, deviationFactor=0.1, minSizeFactor=0.1)
     print("  Seeded entire part globally with size={:.3f}".format(mesh_size_global))
 
-    print("  Generating mesh for designated regions ({} cells)...".format(len(all_meshed_cells_region)))
-    part_obj.generateMesh(regions=(all_meshed_cells_region,))
+    print("  Generating mesh for designated regions...")
+    part_obj.generateMesh(regions=(all_meshed_region,))
     if not part_obj.elements: print("  WARNING: Mesh generation resulted in 0 elements for '{}'.".format(part_obj.name))
     else: print("  Mesh generated for designated regions: {} nodes, {} elements.".format(len(part_obj.nodes), len(part_obj.elements)))
 
@@ -926,62 +1093,67 @@ def create_iface_nodes(part_obj):
         print("  Part '{}' has no meshed elements at all. Cannot create 'iface' set.".format(part_obj.name))
         part_obj.Set(name='iface', nodes=part_module.NodeArray([])); return
 
-    if 'MD' not in part_obj.sets or not part_obj.sets['MD'].cells:
-        print("  'MD' cell set not found or empty for part '{}'. Cannot find 'iface' nodes.".format(part_obj.name))
+    is_2d = fe_dimensionality == '2d'
+    if 'MD' not in part_obj.sets or (not is_2d and not part_obj.sets['MD'].cells) or (is_2d and not part_obj.sets['MD'].faces):
+        print("  'MD' region set not found or empty for part '{}'. Cannot find 'iface' nodes.".format(part_obj.name))
         part_obj.Set(name='iface', nodes=part_module.NodeArray([])); return
 
     fe_bd_node_labels = set()
     sets_to_check = ['FE']
-    if bridge_cellset and 'BD' in part_obj.sets: # Check if BD set was actually created
-        sets_to_check.append('BD')
+    if bridge_cellset and 'BD' in part_obj.sets: sets_to_check.append('BD')
 
     for set_name in sets_to_check:
         if set_name in part_obj.sets:
-            # Handle both cell sets and element sets
-            if part_obj.sets[set_name].cells:
-                cell_obj_array = part_obj.sets[set_name].cells
-                for i in range(len(cell_obj_array)):
-                    cell = cell_obj_array[i]
-                    elements_in_cell = cell.getElements()
-                    for elem in elements_in_cell:
-                        for node_obj in elem.getNodes():
-                            fe_bd_node_labels.add(node_obj.label)
-            elif part_obj.sets[set_name].elements:
-                elements_in_set = part_obj.sets[set_name].elements
-                for elem in elements_in_set:
-                    for node_obj in elem.getNodes():
-                        fe_bd_node_labels.add(node_obj.label)
-
+            # Handle elements directly if it is an element set
+            if part_obj.sets[set_name].elements:
+                for elem in part_obj.sets[set_name].elements:
+                    for node_obj in elem.getNodes(): fe_bd_node_labels.add(node_obj.label)
+            # Handle 3D cells
+            elif not is_2d and part_obj.sets[set_name].cells:
+                for cell in part_obj.sets[set_name].cells:
+                    for elem in cell.getElements():
+                        for node_obj in elem.getNodes(): fe_bd_node_labels.add(node_obj.label)
+            # Handle 2D faces
+            elif is_2d and part_obj.sets[set_name].faces:
+                for face in part_obj.sets[set_name].faces:
+                    for elem in face.getElements():
+                        for node_obj in elem.getNodes(): fe_bd_node_labels.add(node_obj.label)
 
     if not fe_bd_node_labels:
         print("  No nodes found in meshed FE or BD regions. 'iface' will be empty.")
         part_obj.Set(name='iface', nodes=part_module.NodeArray([])); return
 
     md_boundary_node_labels = set()
-    md_cell_array = part_obj.sets['MD'].cells
-    for md_cell_index in range(len(md_cell_array)):
-        current_md_cell = md_cell_array[md_cell_index]
+    if is_2d:
+        md_face_array = part_obj.sets['MD'].faces
+        for face_idx in range(len(md_face_array)):
+            current_md_face = md_face_array[face_idx]
+            edges_indices = current_md_face.getEdges()
+            for edge_idx in edges_indices:
+                nodes_on_edge = part_obj.edges[edge_idx].getNodes()
+                if nodes_on_edge: md_boundary_node_labels.update(n.label for n in nodes_on_edge)
+    else:
+        md_cell_array = part_obj.sets['MD'].cells
+        for md_cell_index in range(len(md_cell_array)):
+            current_md_cell = md_cell_array[md_cell_index]
 
-        md_cell_vertices_indices = current_md_cell.getVertices()
-        for vert_idx in md_cell_vertices_indices:
-            vertex_obj = part_obj.vertices[vert_idx]
-            nodes_on_vert = vertex_obj.getNodes()
-            if nodes_on_vert: md_boundary_node_labels.update(n.label for n in nodes_on_vert)
+            md_cell_vertices_indices = current_md_cell.getVertices()
+            for vert_idx in md_cell_vertices_indices:
+                nodes_on_vert = part_obj.vertices[vert_idx].getNodes()
+                if nodes_on_vert: md_boundary_node_labels.update(n.label for n in nodes_on_vert)
 
-        md_cell_edges_indices = current_md_cell.getEdges()
-        for edge_idx in md_cell_edges_indices:
-            edge_obj = part_obj.edges[edge_idx]
-            nodes_on_edge = edge_obj.getNodes()
-            if nodes_on_edge: md_boundary_node_labels.update(n.label for n in nodes_on_edge)
+            md_cell_edges_indices = current_md_cell.getEdges()
+            for edge_idx in md_cell_edges_indices:
+                nodes_on_edge = part_obj.edges[edge_idx].getNodes()
+                if nodes_on_edge: md_boundary_node_labels.update(n.label for n in nodes_on_edge)
 
-        md_cell_faces_indices = current_md_cell.getFaces()
-        for face_idx in md_cell_faces_indices:
-            face_obj = part_obj.faces[face_idx]
-            nodes_on_face = face_obj.getNodes()
-            if nodes_on_face: md_boundary_node_labels.update(n.label for n in nodes_on_face)
+            md_cell_faces_indices = current_md_cell.getFaces()
+            for face_idx in md_cell_faces_indices:
+                nodes_on_face = part_obj.faces[face_idx].getNodes()
+                if nodes_on_face: md_boundary_node_labels.update(n.label for n in nodes_on_face)
 
     if not md_boundary_node_labels:
-        print("  No geometric boundary nodes found for MD cells. 'iface' will be empty.")
+        print("  No geometric boundary nodes found for MD region. 'iface' will be empty.")
         part_obj.Set(name='iface', nodes=part_module.NodeArray([])); return
 
     iface_labels = list(fe_bd_node_labels.intersection(md_boundary_node_labels))

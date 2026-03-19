@@ -142,7 +142,23 @@ def parse_inp_file(file_path):
                                 'leading_spaces': node_line_match.group(1), 'after_node_id': node_line_match.group(3),
                                 'after_x': node_line_match.group(5), 'after_y': node_line_match.group(7),
                                 'x_original': parts[1].strip(), 'y_original': parts[2].strip(),
-                                'z_original': parts[3].strip(), 'full_line': line.rstrip('\n')
+                                'z_original': parts[3].strip(), 'full_line': line.rstrip('\n'), 'is_2d': False
+                            }
+                    except ValueError:
+                        pass
+                elif len(parts) == 3:
+                    try:
+                        node_id = int(parts[0].strip())
+                        x, y = float(parts[1].strip()), float(parts[2].strip())
+                        nodes_dict[node_id] = [x, y, 0.0]
+                        
+                        node_line_match = re.match(r'^(\s*)(\d+),(\s*)([^,]+),(\s*)([^,]+)', line)
+                        if node_line_match:
+                            node_formats[node_id] = {
+                                'leading_spaces': node_line_match.group(1), 'after_node_id': node_line_match.group(3),
+                                'after_x': node_line_match.group(5), 'after_y': '',
+                                'x_original': parts[1].strip(), 'y_original': parts[2].strip(),
+                                'z_original': '', 'full_line': line.rstrip('\n'), 'is_2d': True
                             }
                     except ValueError:
                         pass
@@ -160,10 +176,29 @@ def parse_inp_file(file_path):
     
     return nodes_dict, file_structure, node_formats, nsets
 
-def pre_correct_boun_nodes(nodes_dict, nsets):
+def pre_correct_boun_nodes(nodes_dict, nsets, params):
     """Adjusts nodes in BOUN sets to be perfectly aligned on their respective planes."""
     print("Pre-correcting BOUN node sets for perfect alignment:")
-    axis_map = {'x': 0, 'y': 1, 'z': 2}
+    
+    fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
+    if fe_dimensionality == '2d':
+        is_burrito = params.get('circular_burrito_radius') is not None
+        if is_burrito:
+            dropped_axis = params['pbc_direction'] - 1
+        else:
+            dropped_axis = None
+            for i in range(3):
+                if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                    dropped_axis = i
+                    break
+        kept_axes = [0, 1, 2]
+        if dropped_axis is not None:
+            kept_axes.remove(dropped_axis)
+            
+        axis_chars = ['x', 'y', 'z']
+        axis_map = {axis_chars[physical_axis]: idx for idx, physical_axis in enumerate(kept_axes)}
+    else:
+        axis_map = {'x': 0, 'y': 1, 'z': 2}
     for nset_name, node_ids in nsets.items():
         if not node_ids or not nset_name.startswith('BOUN_'):
             continue
@@ -192,12 +227,38 @@ def pre_correct_boun_nodes(nodes_dict, nsets):
             print(f"  Adjusted {adjustment_count} nodes in {nset_name} to {axis_char}={voted_coord}")
 
 def get_processing_directions(params):
-    """Determine which directions need processing based on parameters."""
+    """Determine which mapped directions (1 for X, 2 for Y in 2D, or 1-3 in 3D) need processing based on parameters."""
+    fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
+
+    if fe_dimensionality == '2d':
+        is_burrito = params.get('circular_burrito_radius') is not None
+        if is_burrito:
+            dropped_axis = params['pbc_direction'] - 1
+        else:
+            dropped_axis = None
+            for i in range(3):
+                if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                    dropped_axis = i
+                    break
+        kept_axes = [0, 1, 2]
+        if dropped_axis is not None:
+            kept_axes.remove(dropped_axis)
+            
+        directions = []
+        if is_burrito:
+            # 2D cross sections of infinite cylinders have no periodicity in the 2D plane
+            pass
+        else:
+            for i in kept_axes:
+                if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                    mapped_idx = kept_axes.index(i) # 0 for X, 1 for Y
+                    directions.append(mapped_idx + 1)
+        return directions
+
+    # --- 3D Logic ---
     if params.get('circular_burrito_radius') is not None:
-        # For circular systems, only process the specified pbc_direction
         return [params['pbc_direction']]
     else:
-        # For rectangular systems, process directions with None in domain bounds
         directions = []
         for i in range(3):
             if (params['domain_min_coords'][i] is None or 
@@ -493,17 +554,14 @@ def write_output_file(file_structure, nodes_dict, node_formats, output_file):
                 
                 if in_node_section and line.strip():
                     parts = line.strip().split(',')
-                    if len(parts) >= 4:
+                    if len(parts) >= 3:
                         try:
                             node_id = int(parts[0].strip())
                             if node_id in nodes_dict and node_id in node_formats:
-                                # Get updated coordinates
                                 x, y, z = nodes_dict[node_id]
-                                
-                                # Format coordinates to match original precision and format
                                 fmt = node_formats[node_id]
+                                is_2d = fmt.get('is_2d', False)
                                 
-                                # Use the same formatting logic as the original
                                 def format_coord(value, original):
                                     if value == int(value):
                                         return f"{int(value)}."
@@ -513,11 +571,13 @@ def write_output_file(file_structure, nodes_dict, node_formats, output_file):
                                 
                                 x_str = format_coord(x, fmt['x_original'])
                                 y_str = format_coord(y, fmt['y_original'])
-                                z_str = format_coord(z, fmt['z_original'])
                                 
-                                # Build the line with proper spacing and commas
-                                new_line = (fmt['leading_spaces'] + f"{node_id}," + fmt['after_node_id'] + x_str + "," +
-                                    fmt['after_x'] + y_str + "," + fmt['after_y'] + z_str + '\n')
+                                if is_2d:
+                                    new_line = (fmt['leading_spaces'] + f"{node_id}," + fmt['after_node_id'] + x_str + "," + fmt['after_x'] + y_str + '\n')
+                                else:
+                                    z_str = format_coord(z, fmt['z_original'])
+                                    new_line = (fmt['leading_spaces'] + f"{node_id}," + fmt['after_node_id'] + x_str + "," +
+                                        fmt['after_x'] + y_str + "," + fmt['after_y'] + z_str + '\n')
                                 
                                 f.write(new_line)
                             else:
@@ -555,7 +615,7 @@ def main():
     print(f"BOUN Nsets found: {len([k for k in nsets if k.startswith('BOUN_')])}")
 
     # Pre-correct boundary nodes for perfect alignment
-    pre_correct_boun_nodes(nodes_dict, nsets)
+    pre_correct_boun_nodes(nodes_dict, nsets, params)
     
     # Determine processing directions
     processing_directions = get_processing_directions(params)
