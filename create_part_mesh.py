@@ -106,6 +106,7 @@ circular_burrito_radius = params['circular_burrito_radius']
 pbc_direction = params['pbc_direction']
 
 fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
+fe_element_shape = str(params.get('fe_element_shape', 'hex')).lower()
 
 dropped_axis = None
 kept_axes = [0, 1, 2] # x, y, z indices
@@ -133,6 +134,8 @@ def map_2d_to_3d(coords_2d, dropped_axis_val=0.0):
 
 bridge_thickness = params['bridge_thickness']
 default_mesh_size = params['default_mesh_size']
+mesh_coarsening_factor = params.get('mesh_coarsening_factor', None)
+mesh_coarsening_variant = params.get('mesh_coarsening_variant', 'step_fine')
 tol = params['tol']
 
 generate_logs = params.get('generate_logs', False)
@@ -1010,13 +1013,14 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
                 print("  WARNING: No faces for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
 
 
-def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset_flag, mesh_md_region_flag, mesh_cutout_region_flag):
+def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset_flag, mesh_md_region_flag, mesh_cutout_region_flag,
+                                      coarsening_factor, coarsening_variant, md_iface_bounds, bridge_thick, tol_geom, lammps_box):
     print("\nAssigning mesh controls and generating mesh for '{}'...".format(part_obj.name))
     is_2d = fe_dimensionality == '2d'
     if is_2d and not part_obj.faces: raise ValueError("Part '{}' has no faces to mesh.".format(part_obj.name))
     if not is_2d and not part_obj.cells: raise ValueError("Part '{}' has no cells to mesh.".format(part_obj.name))
 
-    meshed_region_items_list = []
+    meshed_region_items_list =[]
     def extract_items(set_obj):
         return set_obj.faces if is_2d else set_obj.cells
 
@@ -1042,7 +1046,7 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
         print("  WARNING: No items found in designated regions to mesh. Skipping mesh generation.")
         return
 
-    unique_items_to_mesh = []
+    unique_items_to_mesh =[]
     seen_indices = set()
     for item in meshed_region_items_list:
         if item.index not in seen_indices:
@@ -1055,32 +1059,183 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
 
     all_meshed_region = part_module.FaceArray(faces=unique_items_to_mesh) if is_2d else part_module.CellArray(cells=unique_items_to_mesh)
 
-    if is_2d:
-        elemType1 = mesh.ElemType(elemCode=CPE4, elemLibrary=STANDARD)
-        elemType2 = mesh.ElemType(elemCode=CPE3, elemLibrary=STANDARD)
-        part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2))
-        print("  Assigned CPE4/CPE3 element types to meshed 2D regions.")
-    else:
-        elemType1 = mesh.ElemType(elemCode=C3D8, elemLibrary=STANDARD)
-        elemType2 = mesh.ElemType(elemCode=C3D6, elemLibrary=STANDARD)
-        elemType3 = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
-        part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2, elemType3))
-        print("  Assigned C3D8/C3D6/C3D4 element types to meshed 3D regions.")
-        
-    try:
+    if fe_element_shape == 'tet':
         if is_2d:
-            part_obj.setMeshControls(regions=all_meshed_region, elemShape=QUAD_DOMINATED, technique=FREE)
-            print("  Assigned QUAD_DOMINATED/FREE to meshed region faces.")
+            elemTypeTri = mesh.ElemType(elemCode=CPE3, elemLibrary=STANDARD)
+            part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemTypeTri,))
+            part_obj.setMeshControls(regions=all_meshed_region, elemShape=TRI, technique=FREE)
+            print("  Assigned TRI/FREE (CPE3) to meshed 2D regions.")
         else:
-            part_obj.setMeshControls(regions=all_meshed_region, technique=SWEEP)
-            print("  Assigned SWEEP to meshed region cells.")
-    except AbaqusException as e_meshc: print("  WARNING: Failed to apply mesh control: {}. Using default.".format(e_meshc))
+            elemTypeTet = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
+            part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemTypeTet,))
+            part_obj.setMeshControls(regions=all_meshed_region, elemShape=TET, technique=FREE)
+            print("  Assigned TET/FREE (C3D4) to meshed 3D regions.")
+    else:
+        if is_2d:
+            elemType1 = mesh.ElemType(elemCode=CPE4, elemLibrary=STANDARD)
+            elemType2 = mesh.ElemType(elemCode=CPE3, elemLibrary=STANDARD)
+            part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2))
+            part_obj.setMeshControls(regions=all_meshed_region, elemShape=QUAD_DOMINATED, technique=FREE)
+            print("  Assigned QUAD_DOMINATED/FREE (CPE4/CPE3) to meshed 2D regions.")
+        else:
+            elemType1 = mesh.ElemType(elemCode=C3D8, elemLibrary=STANDARD)
+            elemType2 = mesh.ElemType(elemCode=C3D6, elemLibrary=STANDARD)
+            elemType3 = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
+            part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemType1, elemType2, elemType3))
+            try:
+                part_obj.setMeshControls(regions=all_meshed_region, technique=SWEEP)
+                print("  Assigned SWEEP (C3D8/C3D6/C3D4) to meshed 3D regions.")
+            except AbaqusException as e_meshc: 
+                print("  WARNING: Failed to apply SWEEP control: {}. Using default.".format(e_meshc))
 
-    part_obj.seedPart(size=mesh_size_global, deviationFactor=0.1, minSizeFactor=0.1)
-    print("  Seeded entire part globally with size={:.3f}".format(mesh_size_global))
+    # Evaluate coarsening/refinement
+    eff_coarsening = coarsening_factor if (coarsening_factor is not None and coarsening_factor > 0) else 1.0
+    outer_mesh_size = mesh_size_global * eff_coarsening
+
+    # Seed the whole part globally with the outer size first
+    part_obj.seedPart(size=outer_mesh_size, deviationFactor=0.1, minSizeFactor=0.1)
+    print("  Seeded entire part globally with size={:.3f}".format(outer_mesh_size))
+
+    if eff_coarsening != 1.0:
+        print("  Applying local inner mesh size={:.3f} for coarsening factor={} (variant: {})".format(mesh_size_global, eff_coarsening, coarsening_variant))
+        
+        # Pure MD bounds (Core block)
+        md_x_min = md_iface_bounds['xlo'] - tol_geom
+        md_x_max = md_iface_bounds['xhi'] + tol_geom
+        md_y_min = md_iface_bounds['ylo'] - tol_geom
+        md_y_max = md_iface_bounds['yhi'] + tol_geom
+        md_z_min = md_iface_bounds['zlo'] - tol_geom
+        md_z_max = md_iface_bounds['zhi'] + tol_geom
+
+        # Full BD bounds (Core block + bridge extensions)
+        bd_x_min = md_iface_bounds['xlo'] - bridge_thick - tol_geom
+        bd_x_max = md_iface_bounds['xhi'] + bridge_thick + tol_geom
+        bd_y_min = md_iface_bounds['ylo'] - bridge_thick - tol_geom
+        bd_y_max = md_iface_bounds['yhi'] + bridge_thick + tol_geom
+        bd_z_min = md_iface_bounds['zlo'] - bridge_thick - tol_geom
+        bd_z_max = md_iface_bounds['zhi'] + bridge_thick + tol_geom
+        
+        dropped_center = 0.0
+        if is_2d:
+            ax_chars = ['x', 'y', 'z']
+            dropped_center = (lammps_box[ax_chars[dropped_axis]+'lo'] + lammps_box[ax_chars[dropped_axis]+'hi']) / 2.0
+            
+        # Determine Periodic Directions to protect the Sweep Path
+        is_pbc = {'x': False, 'y': False, 'z': False}
+        if circular_burrito_radius is not None:
+            if pbc_direction == 1: is_pbc['x'] = True
+            elif pbc_direction == 2: is_pbc['y'] = True
+            elif pbc_direction == 3: is_pbc['z'] = True
+        else:
+            if domain_min_coords[0] is None and domain_max_coords[0] is None: is_pbc['x'] = True
+            if domain_min_coords[1] is None and domain_max_coords[1] is None: is_pbc['y'] = True
+            if domain_min_coords[2] is None and domain_max_coords[2] is None: is_pbc['z'] = True
+
+        fine_edges =[]
+        coarse_edges =[]
+
+        for edge in part_obj.edges:
+            v_indices = edge.getVertices()
+            v1_coords = part_obj.vertices[v_indices[0]].pointOn[0]
+            if len(v_indices) > 1:
+                v2_coords = part_obj.vertices[v_indices[1]].pointOn[0]
+            else:
+                v2_coords = v1_coords 
+                
+            x1, y1, z1 = v1_coords[0], v1_coords[1], v1_coords[2] if not is_2d else 0.0
+            x2, y2, z2 = v2_coords[0], v2_coords[1], v2_coords[2] if not is_2d else 0.0
+            
+            if is_2d:
+                x1, y1, z1 = map_2d_to_3d((x1, y1), dropped_axis_val=dropped_center)
+                x2, y2, z2 = map_2d_to_3d((x2, y2), dropped_axis_val=dropped_center)
+                
+            if fe_element_shape == 'tet':
+                # --- UNSTRUCTURED 3D BOUNDING BOX CLASSIFICATION (TET) ---
+                # Tets don't have Sweep constraints. We can aggressively coarsen in ALL directions!
+                c_min_x, c_max_x = min(x1, x2), max(x1, x2)
+                c_min_y, c_max_y = min(y1, y2), max(y1, y2)
+                c_min_z, c_max_z = min(z1, z2), max(z1, z2)
+                
+                is_fully_inside = (c_min_x >= bd_x_min - tol_geom and c_max_x <= bd_x_max + tol_geom and
+                                   c_min_y >= bd_y_min - tol_geom and c_max_y <= bd_y_max + tol_geom and
+                                   c_min_z >= bd_z_min - tol_geom and c_max_z <= bd_z_max + tol_geom)
+                
+                is_fully_outside = (c_max_x <= bd_x_min + tol_geom or c_min_x >= bd_x_max - tol_geom or
+                                    c_max_y <= bd_y_min + tol_geom or c_min_y >= bd_y_max - tol_geom or
+                                    c_max_z <= bd_z_min + tol_geom or c_min_z >= bd_z_max - tol_geom)
+                
+                if coarsening_variant == "step_coarse":
+                    if is_fully_inside: fine_edges.append(edge)
+                    elif is_fully_outside: coarse_edges.append(edge)
+                    else: pass # Leave transition edges unseeded for smooth grading
+                else: # step_fine
+                    if not is_fully_outside: fine_edges.append(edge)
+                    else: coarse_edges.append(edge)
+
+            else:
+                # --- ORIGINAL MIDPOINT/AXIAL CLASSIFICATION (HEX/SWEEP) ---
+                # Use geometric midpoint to classify the edge
+                mx = (x1 + x2) / 2.0
+                my = (y1 + y2) / 2.0
+                mz = (z1 + z2) / 2.0
+                
+                # Check if edge is purely axial (parallel to a periodic sweep direction)
+                dx, dy, dz = abs(x1 - x2), abs(y1 - y2), abs(z1 - z2)
+                is_axial = False
+                if is_pbc['x'] and dx > tol_geom and dy < tol_geom and dz < tol_geom: is_axial = True
+                if is_pbc['y'] and dy > tol_geom and dx < tol_geom and dz < tol_geom: is_axial = True
+                if is_pbc['z'] and dz > tol_geom and dx < tol_geom and dy < tol_geom: is_axial = True
+                
+                # -----------------------------------------------------------------------------------
+                # MODULAR COARSENING VARIANTS
+                # -----------------------------------------------------------------------------------
+                if coarsening_variant == "step_fine":
+                    # Single large bounding box (Pure MD + bridge in all directions simultaneously)
+                    if (bd_x_min <= mx <= bd_x_max and bd_y_min <= my <= bd_y_max and bd_z_min <= mz <= bd_z_max):
+                        fine_edges.append(edge)
+                        
+                elif coarsening_variant == "step_coarse":
+                    # Seed fine only in pure MD. Coarsen everywhere else (Longitudinal & Axial).
+                    v1_in_md = (md_x_min <= x1 <= md_x_max and md_y_min <= y1 <= md_y_max and md_z_min <= z1 <= md_z_max)
+                    v2_in_md = (md_x_min <= x2 <= md_x_max and md_y_min <= y2 <= md_y_max and md_z_min <= z2 <= md_z_max)
+                    
+                    if v1_in_md and v2_in_md:
+                        # Edge entirely inside MD region
+                        fine_edges.append(edge)
+                    elif not v1_in_md and not v2_in_md:
+                        # Edge completely outside MD region.
+                        # Aggressively coarsen axial (non-bridge) directions AND longitudinal extensions.
+                        if is_axial:
+                            coarse_edges.append(edge)
+                        elif not (md_x_min <= mx <= md_x_max and md_y_min <= my <= md_y_max and md_z_min <= mz <= md_z_max):
+                            # This catches longitudinal edges whose midpoint is outside the MD box.
+                            coarse_edges.append(edge)
+                    else:
+                        # Transitional edge crossing the MD boundary -> leave unseeded for grading.																 
+                        pass
+                # -----------------------------------------------------------------------------------
+            
+        if fine_edges:
+            part_obj.seedEdgeBySize(edges=part_module.EdgeArray(edges=fine_edges), size=mesh_size_global, deviationFactor=0.1, minSizeFactor=0.1)
+            print("  Seeded {} inner edges with explicit FINE mesh size={:.3f}".format(len(fine_edges), mesh_size_global))
+            
+        if coarse_edges:
+            part_obj.seedEdgeBySize(edges=part_module.EdgeArray(edges=coarse_edges), size=outer_mesh_size, deviationFactor=0.1, minSizeFactor=0.1)
+            print("  Seeded {} outer edges with explicit COARSE mesh size={:.3f}".format(len(coarse_edges), outer_mesh_size))
 
     print("  Generating mesh for designated regions...")
-    part_obj.generateMesh(regions=(all_meshed_region,))
+    try:
+        part_obj.generateMesh(regions=(all_meshed_region,))
+    except AbaqusException as e:
+        if eff_coarsening != 1.0 and not is_2d:
+            print("  WARNING: SWEEP meshing failed to resolve unstructured transition. Falling back to FREE/TET meshing (Error: {})...".format(e))
+            elemTypeTet = mesh.ElemType(elemCode=C3D4, elemLibrary=STANDARD)
+            part_obj.setElementType(regions=(all_meshed_region,), elemTypes=(elemTypeTet,))
+            part_obj.setMeshControls(regions=all_meshed_region, elemShape=TET, technique=FREE)
+            part_obj.generateMesh(regions=(all_meshed_region,))
+        else:
+            raise
+
     if not part_obj.elements: print("  WARNING: Mesh generation resulted in 0 elements for '{}'.".format(part_obj.name))
     else: print("  Mesh generated for designated regions: {} nodes, {} elements.".format(len(part_obj.nodes), len(part_obj.elements)))
 
@@ -1234,13 +1389,10 @@ def run_meshing_process():
         myPart = create_partitioned_part(myModel, part_name, overall_part_bounds, physical_partition_coords, tol)
 
         if myPart:
-            create_part_geometry_sets(myPart, md_interface_bounds, physical_partition_coords, tol, bridge_cellset, lammps_box_orig,
-                                      overall_part_bounds,
-                                      cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
-                                      have_padding, boun_set_bounds)
+            create_part_geometry_sets(myPart, md_interface_bounds, physical_partition_coords, tol, bridge_cellset, lammps_box_orig, overall_part_bounds, cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth, have_padding, boun_set_bounds)
             create_part_outer_boundary_sets(myPart, overall_part_bounds, boun_set_bounds, tol)
 
-            assign_mesh_controls_and_generate(myPart, default_mesh_size, bridge_cellset, mesh_md_region, mesh_cutout_region)
+            assign_mesh_controls_and_generate(myPart, default_mesh_size, bridge_cellset, mesh_md_region, mesh_cutout_region, mesh_coarsening_factor, mesh_coarsening_variant, md_interface_bounds, bridge_thickness, tol, lammps_box_orig)
             
             if bridge_cellset and myPart.elements:
                 create_bd_element_set(myPart, lammps_box_orig, tol)
