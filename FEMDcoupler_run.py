@@ -8,16 +8,17 @@ import time
 def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
         params = json.load(f)
-    skip_gui = params.get('skip_abaqus_GUI', False)
-    abaqus_mode = "noGUI" if skip_gui else "script"
+    # Unified mesher selection
+    mesher = params.get('mesher', 'gmsh').lower()
 
     try:
-        # Resolve config and script to absolute paths for directory-agnostic execution
+        # Resolve config and scripts to absolute paths for directory-agnostic execution
         json_abs = os.path.abspath(json_file)
-        script_abs = os.path.abspath("create_part_mesh.py")
+        abaqus_script_abs = os.path.abspath("create_part_mesh_abaqus.py")
+        gmsh_script_abs = os.path.abspath("create_part_mesh_gmsh.py")
         output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
 
-        # --- Wait for LAMMPS preprocessing output before starting Abaqus ---
+        # --- Wait for LAMMPS preprocessing output before starting FE mesher ---
         # Only needed when execution mode requires an external/manual LAMMPS run.
         exec_mode = params.get('lammps_execution_mode', 'local').lower()
         min_param = params.get('lammps_minimization', False)
@@ -37,7 +38,8 @@ def execute_fe_worker(json_file):
                 target_data_path = output_file_base + "_1bounTrunPreMin.data"
 
             if not os.path.exists(target_data_path):
-                print("[FE] Waiting for LAMMPS output before starting Abaqus...")
+                mesher_name = "Gmsh" if mesher == 'gmsh' else "Abaqus"
+                print("[FE] Waiting for LAMMPS output before starting {}...".format(mesher_name))
                 wait_start = time.time()
                 while not os.path.exists(target_data_path):
                     elapsed = int(time.time() - wait_start)
@@ -47,21 +49,36 @@ def execute_fe_worker(json_file):
                     sys.stdout.flush()
                     time.sleep(1)
                 total_wait = int(time.time() - wait_start)
-                sys.stdout.write("\r  [Elapsed: {}s] Found LAMMPS output! Starting Abaqus now.{}\n".format(
-                    total_wait, " " * 20))
+                sys.stdout.write("\r  [Elapsed: {}s] Found LAMMPS output! Starting {} now.{}\n".format(
+                    total_wait, mesher_name, " " * 20))
                 sys.stdout.flush()
         # ---------------------------------------------------------------------
 
-        print("[FE] Starting mesh creation...")
-        if os.name == 'nt':
-            r1 = subprocess.call('abaqus cae {name}={script} -- "{json}"'.format(name=abaqus_mode, script=script_abs, json=json_abs), cwd=output_dir, shell=True)
-        else:
-            r1 = subprocess.call(['abaqus', 'cae', '{}={}'.format(abaqus_mode, script_abs), '--', json_abs], cwd=output_dir)
+        if mesher in ('abaqus_gui', 'abaqus_nogui'):
+            abaqus_mode = "noGUI" if mesher == 'abaqus_nogui' else "script"
+            print("[FE] Starting Abaqus mesh creation...")
+            if os.name == 'nt':
+                r1 = subprocess.call('abaqus cae {name}={script} -- "{json}"'.format(name=abaqus_mode, script=abaqus_script_abs, json=json_abs), cwd=output_dir, shell=True)
+            else:
+                r1 = subprocess.call(['abaqus', 'cae', '{}={}'.format(abaqus_mode, abaqus_script_abs), '--', json_abs], cwd=output_dir)
+        else:  # 'gmsh'
+            print("[FE] Starting Gmsh mesh creation...")
+            r1 = subprocess.call([sys.executable, gmsh_script_abs, json_abs], cwd=output_dir)
         if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
 
-        print("\n[FE] Adjusting periodicity...")
-        r2 = subprocess.call([sys.executable, "create_periodicity_mesh.py", json_file])
-        if r2 != 0: raise RuntimeError("Periodicity adjustment failed with code {}.".format(r2))
+        if params.get('dPBC_correction', True):
+            fe_dim = str(params.get('fe_dimensionality', '3d')).lower()
+            is_hex = str(params.get('fe_element_shape', 'hex')).lower() == 'hex'
+            is_burrito = params.get('circular_burrito_radius') is not None
+            
+            if not is_hex:
+                print("\n[FE] Skipping periodicity adjustment (only applicable for structured hex meshes).")
+            elif is_burrito:
+                print("\n[FE] Skipping periodicity adjustment (not applicable for circular burrito geometry).")
+            else:
+                print("\n[FE] Adjusting periodicity...")
+                r2 = subprocess.call([sys.executable, "create_periodicity_mesh.py", json_file])
+                if r2 != 0: raise RuntimeError("Periodicity adjustment failed with code {}.".format(r2))
 
         print("\n[FE] Merging FE/MD system...")
         r3 = subprocess.call([sys.executable, "create_merge_FEMD_data_inp.py", json_file])

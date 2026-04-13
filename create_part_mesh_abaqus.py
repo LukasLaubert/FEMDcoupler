@@ -80,7 +80,7 @@ if config_filename:
             log_filename = output_file_val.encode('utf-8') + "_genFE.log"
         else:
             log_filename = output_file_val + "_genFE.log"
-        sys.stdout = Tee(log_filename, "w", params_log.get('skip_abaqus_GUI', False))
+        sys.stdout = Tee(log_filename, "w", params_log.get('mesher', 'gmsh') == 'abaqus_nogui')
 
 # Log the header so it's captured in the file
 print("======================================================================")

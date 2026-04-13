@@ -226,7 +226,11 @@ def _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names):
         'C3D6': [(0,1), (1,2), (2,0), (3,4), (4,5), (5,3), (0,3), (1,4), (2,5)],
         'C3D4': [(0,1), (1,2), (2,0), (0,3), (1,3), (2,3)],
         'CPE4': [(0,1), (1,2), (2,3), (3,0)],
-        'CPE3': [(0,1), (1,2), (2,0)]
+        'CPE3': [(0,1), (1,2), (2,0)],
+        'CPS4': [(0,1), (1,2), (2,3), (3,0)],  # Gmsh plane-stress quad
+        'CPS3': [(0,1), (1,2), (2,0)],           # Gmsh plane-stress tri
+        'CPS4R': [(0,1), (1,2), (2,3), (3,0)],
+        'CPE4R': [(0,1), (1,2), (2,3), (3,0)],
     }
     
     relevant_elems = set()
@@ -367,8 +371,17 @@ def run_femd_merger():
                 ax_char = ['x', 'y', 'z'][dropped_axis]
                 if params.get('lammps_original_box_bounds'):
                     dropped_center = (params['lammps_original_box_bounds'][ax_char+'lo'] + params['lammps_original_box_bounds'][ax_char+'hi']) / 2.0
-                else: 
+                else:
+                    # Fallback: read box bounds from the LAMMPS data file directly
                     dropped_center = 0.0
+                    try:
+                        with open(datafile_path, 'r') as _f:
+                            for _line in _f:
+                                _p = _line.split()
+                                if len(_p) >= 4 and _p[2] == ax_char+'lo' and _p[3] == ax_char+'hi':
+                                    dropped_center = (float(_p[0]) + float(_p[1])) / 2.0
+                                    break
+                    except: pass
             else:
                 dropped_axis = 2
                 kept_axes = [0, 1]
@@ -490,6 +503,7 @@ if __name__ == "__main__":
                     config_file_init,
                     output_base + "_FEMD_merged.data",
                     output_base + ".cae", # Abaqus project file
+                    output_base + ".msh", # Gmsh mesh file
                     output_base + "_0bounTrunOnly.data",
                     output_base + "_1bounTrunPreMin.data",
                     output_base + "_2bounTrunEquil.data",

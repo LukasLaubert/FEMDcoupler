@@ -12,7 +12,7 @@ class ParamConfig:
     output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
     generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
     extra_setup_folder = True       # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
-    skip_abaqus_GUI = False         # if True, generates the mesh without starting the Abaqus CAE GUI (executes in nogui mode). This is significantly faster and recommended especially on Linux computers, where automatic script execution fails (see README.md) when no mesh and set adaptations are required    
+    mesher = "abaqus_gui"                 # meshing backend: "gmsh" (Gmsh/OpenCASCADE), "abaqus_gui" (Abaqus CAE with GUI), or "abaqus_nogui" (Abaqus CAE headless)
 
     # --- FE GEOMETRY PARAMETERS ---
     fe_dimensionality = "3d"       # "3d" (default) or "2d"; in 2D mode, the axis with None bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
