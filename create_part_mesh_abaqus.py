@@ -102,6 +102,12 @@ with open(config_filename, 'r') as f:
 
 domain_min_coords = params['domain_min_coords']
 domain_max_coords = params['domain_max_coords']
+
+falses = [i for i, v in enumerate(domain_min_coords) if v is False] + [i for i, v in enumerate(domain_max_coords) if v is False]
+falses = list(set(falses))
+
+domain_min_coords = [None if v is False else v for v in domain_min_coords]
+domain_max_coords = [None if v is False else v for v in domain_max_coords]
 circular_burrito_radius = params['circular_burrito_radius']
 pbc_direction = params['pbc_direction']
 
@@ -114,10 +120,15 @@ if fe_dimensionality == '2d':
     if circular_burrito_radius is not None:
         dropped_axis = pbc_direction - 1
     else:
-        nones = [i for i, v in enumerate(domain_min_coords) if v is None]
-        if len(nones) != 1:
-            raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None. Found: {}".format(nones))
-        dropped_axis = nones[0]
+        if len(falses) == 1:
+            dropped_axis = falses[0]
+        elif len(falses) > 1:
+            raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in domain_min_coords/domain_max_coords. Found False at indices: {}".format(falses))
+        else:
+            nones = [i for i, v in enumerate(domain_min_coords) if v is None]
+            if len(nones) != 1:
+                raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None or False. Found Nones: {}".format(nones))
+            dropped_axis = nones[0]
     kept_axes.remove(dropped_axis)
 
 def map_3d_to_2d(coords_3d):
@@ -1466,6 +1477,6 @@ if __name__ == "__main__":
 #    # Clean up folder
 #    print("\nCleaning up temporary files...")
 #    for f in os.listdir('.'):
-#        if f.endswith(('.pyc', '.jnl')) or 'abaqus.rpy' in f:
+#        if f.endswith(('.pyc', '.jnl', '.exception', 'abaqus_acis.log', 'fort.7')) or 'abaqus.rpy' in f:
 #            try: os.remove(f)
 #            except OSError: pass

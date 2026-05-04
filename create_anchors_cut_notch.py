@@ -20,8 +20,8 @@ if not config_filename.endswith('.json'):
 with open(config_filename, 'r') as f:
     params = json.load(f)
 
-domain_min_coords = params['domain_min_coords']
-domain_max_coords = params['domain_max_coords']
+domain_min_coords = [None if v is False else v for v in params['domain_min_coords']]
+domain_max_coords = [None if v is False else v for v in params['domain_max_coords']]
 circular_burrito_radius = params.get('circular_burrito_radius')
 pbc_direction = params.get('pbc_direction')
 bridge_thickness = params['bridge_thickness']

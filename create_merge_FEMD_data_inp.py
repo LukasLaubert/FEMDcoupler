@@ -318,6 +318,15 @@ def run_femd_merger():
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
             
+            # Support 'False' as a marker for the dropped axis in 2D rectangular meshes
+            falses = [i for i, v in enumerate(params.get('domain_min_coords', [])) if v is False] + \
+                     [i for i, v in enumerate(params.get('domain_max_coords', [])) if v is False]
+            params['falses_in_coords'] = list(set(falses))
+            
+            # Treat False as None for all other logic (periodicity, unbounded bounds, etc.)
+            if 'domain_min_coords' in params: params['domain_min_coords'] = [None if v is False else v for v in params['domain_min_coords']]
+            if 'domain_max_coords' in params: params['domain_max_coords'] = [None if v is False else v for v in params['domain_max_coords']]
+
             datafile_path = os.path.splitext(params['output_file'])[0] + '.data'
             inpfile_path = os.path.splitext(params['output_file'])[0] + '.inp'
 
@@ -360,11 +369,15 @@ def run_femd_merger():
             if is_burrito:
                 dropped_axis = params['pbc_direction'] - 1
             else:
+                falses = params.get('falses_in_coords', [])
                 dropped_axis = None
-                for i in range(3):
-                    if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
-                        dropped_axis = i
-                        break
+                if len(falses) == 1:
+                    dropped_axis = falses[0]
+                else:
+                    for i in range(3):
+                        if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                            dropped_axis = i
+                            break
             kept_axes = [0, 1, 2]
             if dropped_axis is not None:
                 kept_axes.remove(dropped_axis)

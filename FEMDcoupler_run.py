@@ -8,6 +8,25 @@ import time
 def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
         params = json.load(f)
+        
+    def fe_print(msg, end="\n"):
+        sys.stdout.write(msg + end)
+        sys.stdout.flush()
+        if params.get('generate_logs', False) and params.get('output_file'):
+            try:
+                base = os.path.splitext(params.get('output_file'))[0]
+                log_path = params.get('output_file') + "_genFE.log"
+                setup_dir = base + ".setup"
+                
+                if params.get('extra_setup_folder', False) and os.path.exists(os.path.join(setup_dir, os.path.basename(log_path))):
+                    log_path = os.path.join(setup_dir, os.path.basename(log_path))
+                    
+                clean_msg = msg.replace('\r', '')
+                if clean_msg.strip() or '\n' in clean_msg:
+                    with open(log_path, "a") as logf:
+                        logf.write(clean_msg + end)
+            except: pass
+
     # Unified mesher selection
     mesher = params.get('mesher', 'gmsh').lower()
 
@@ -19,7 +38,6 @@ def execute_fe_worker(json_file):
         output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
 
         # --- Wait for LAMMPS preprocessing output before starting FE mesher ---
-        # Only needed when execution mode requires an external/manual LAMMPS run.
         exec_mode = params.get('lammps_execution_mode', 'local').lower()
         min_param = params.get('lammps_minimization', False)
         do_pre  = min_param in (True, 'pre', 'dual')
@@ -39,32 +57,43 @@ def execute_fe_worker(json_file):
 
             if not os.path.exists(target_data_path):
                 mesher_name = "Gmsh" if mesher == 'gmsh' else "Abaqus"
-                print("[FE] Waiting for LAMMPS output before starting {}...".format(mesher_name))
+                fe_print("[FE] Waiting for LAMMPS output before starting {}...".format(mesher_name))
                 wait_start = time.time()
                 while not os.path.exists(target_data_path):
                     elapsed = int(time.time() - wait_start)
                     dots = "." * ((elapsed % 3) + 1)
+                    # For dynamic terminal updates, we don't log every tick to file
                     sys.stdout.write("\r  [Elapsed: {}s] Waiting for {} {:<3}".format(
                         elapsed, os.path.basename(target_data_path), dots))
                     sys.stdout.flush()
                     time.sleep(1)
                 total_wait = int(time.time() - wait_start)
-                sys.stdout.write("\r  [Elapsed: {}s] Found LAMMPS output! Starting {} now.{}\n".format(
-                    total_wait, mesher_name, " " * 20))
-                sys.stdout.flush()
+                fe_print("\r  [Elapsed: {}s] Found LAMMPS output! Starting {} now.                    ".format(
+                    total_wait, mesher_name))
         # ---------------------------------------------------------------------
 
         if mesher in ('abaqus_gui', 'abaqus_nogui'):
             abaqus_mode = "noGUI" if mesher == 'abaqus_nogui' else "script"
-            print("[FE] Starting Abaqus mesh creation...")
+            fe_print("[FE] Starting Abaqus mesh creation...")
             if os.name == 'nt':
                 r1 = subprocess.call('abaqus cae {name}={script} -- "{json}"'.format(name=abaqus_mode, script=abaqus_script_abs, json=json_abs), cwd=output_dir, shell=True)
             else:
                 r1 = subprocess.call(['abaqus', 'cae', '{}={}'.format(abaqus_mode, abaqus_script_abs), '--', json_abs], cwd=output_dir)
         else:  # 'gmsh'
-            print("[FE] Starting Gmsh mesh creation...")
+            fe_print("[FE] Starting Gmsh mesh creation...")
             r1 = subprocess.call([sys.executable, gmsh_script_abs, json_abs], cwd=output_dir)
         if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
+
+        # --- Cleanup temporary Abaqus files ---
+        if mesher in ('abaqus_gui', 'abaqus_nogui'):
+            fe_print("  [FE] Cleaning up temporary Abaqus files...")
+            for path in set(['.', output_dir or '.']):
+                if os.path.isdir(path):
+                    for f in os.listdir(path):
+                        if f.endswith(('.pyc', '.jnl', '.exception', 'abaqus_acis.log', 'fort.7')) or 'abaqus.rpy' in f:
+                            try: os.remove(os.path.join(path, f))
+                            except OSError: pass
+        # --------------------------------------
 
         if params.get('dPBC_correction', True):
             fe_dim = str(params.get('fe_dimensionality', '3d')).lower()
@@ -72,23 +101,23 @@ def execute_fe_worker(json_file):
             is_burrito = params.get('circular_burrito_radius') is not None
             
             if not is_hex:
-                print("\n[FE] Skipping periodicity adjustment (only applicable for structured hex meshes).")
+                fe_print("\n[FE] Skipping periodicity adjustment (only applicable for structured hex meshes).")
             elif is_burrito:
-                print("\n[FE] Skipping periodicity adjustment (not applicable for circular burrito geometry).")
+                fe_print("\n[FE] Skipping periodicity adjustment (not applicable for circular burrito geometry).")
             else:
-                print("\n[FE] Adjusting periodicity...")
+                fe_print("\n[FE] Adjusting periodicity...")
                 r2 = subprocess.call([sys.executable, "create_periodicity_mesh.py", json_file])
                 if r2 != 0: raise RuntimeError("Periodicity adjustment failed with code {}.".format(r2))
 
-        print("\n[FE] Merging FE/MD system...")
+        fe_print("\n[FE] Merging FE/MD system...")
         r3 = subprocess.call([sys.executable, "create_merge_FEMD_data_inp.py", json_file])
         if r3 != 0: raise RuntimeError("Merging failed with code {}.".format(r3))
         
-        print("\n[FE] All jobs finished successfully for this configuration.")
+        fe_print("\n[FE] All jobs finished successfully for this configuration.")
     except Exception as e:
-        print("\n" + "!"*70)
-        print("  [FE] ERROR: {}".format(e))
-        print("!"*70 + "\n")
+        fe_print("\n" + "!"*70)
+        fe_print("  [FE] ERROR: {}".format(e))
+        fe_print("!"*70 + "\n")
         try:
             if sys.version_info[0] < 3:
                 raw_input("Press Enter to close this window...")

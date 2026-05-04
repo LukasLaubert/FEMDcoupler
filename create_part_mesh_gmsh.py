@@ -80,8 +80,23 @@ pbc_dir = params.get('pbc_direction', 3)
 bt = params['bridge_thickness']
 tol = params.get('tol', 1e-6)
 
-u_min = list(params['domain_min_coords'])
-u_max = list(params['domain_max_coords'])
+falses = [i for i, v in enumerate(params['domain_min_coords']) if v is False] + [i for i, v in enumerate(params['domain_max_coords']) if v is False]
+falses = list(set(falses))
+
+u_min = [None if v is False else v for v in params['domain_min_coords']]
+u_max = [None if v is False else v for v in params['domain_max_coords']]
+
+if is_2d and not params.get('circular_burrito_radius'):
+    if len(falses) == 1:
+        dropped_axis_candidate = falses[0]
+    elif len(falses) > 1:
+        raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in domain_min_coords/domain_max_coords. Found False at indices: {}".format(falses))
+    else:
+        nones = [i for i, v in enumerate(u_min) if v is None]
+        if len(nones) != 1:
+            raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None or False. Found Nones: {}".format(nones))
+        dropped_axis_candidate = nones[0]
+
 axes =['x', 'y', 'z']
 
 if burrito_radius is not None:
@@ -112,7 +127,7 @@ for i in range(3):
 
 kept_axes, dropped_axis =[0, 1, 2], None
 if is_2d:
-    dropped_axis = pbc_dir - 1 if burrito_radius else next(i for i in range(3) if u_min[i] is None)
+    dropped_axis = pbc_dir - 1 if burrito_radius else dropped_axis_candidate
     kept_axes.remove(dropped_axis)
 
 def map_2d(c3): return c3[kept_axes[0]], c3[kept_axes[1]], 0.0
