@@ -386,7 +386,7 @@ for i, ax in enumerate(axes):
 print("\nConfiguring Mesh Sizing and Fields...")
 mesh_size = params['default_mesh_size']
 coarsening = params.get('mesh_coarsening_factor') or 1.0
-is_hex = str(params.get('fe_element_shape', 'hex')).lower() == 'hex'
+is_hex = str(params.get('fe_element_shape', 'hex')).lower() in ('hex', 'quad')
 
 gmsh.option.setNumber("Mesh.SaveGroupsOfNodes", 1)
 
@@ -522,72 +522,201 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
     with open(inp_path, 'r') as f: lines = f.readlines()
         
     nodes = {}
-    elsets = {}
+    elements = {} # elem_id -> { 'type': type_str, 'nodes': [n1, n2...] }
     
-    # 1. Parse node coordinates for centroid checks
-    in_node = False
+    raw_nsets = {} # name -> list of strings (IDs or other set names)
+    raw_elsets = {} # name -> list of strings
+    
+    current_block = None
+    current_set_name = None
+    current_elem_type = 'UNKNOWN'
+    
+    # 1. Parse everything
     for line in lines:
-        lowered = line.lower()
-        if lowered.startswith('*node'): in_node = True; continue
-        if line.startswith('*'): in_node = False; continue
-        if in_node:
-            p = line.split(',')
-            if len(p) >= 3:
-                try: nodes[int(p[0])] =[float(x) for x in p[1:4]] if len(p)>=4 else [float(p[1]), float(p[2]), 0.0]
+        line_s = line.strip()
+        if not line_s or line_s.startswith('**'): continue
+        
+        lowered = line_s.lower()
+        if line_s.startswith('*'):
+            current_block = None
+            current_set_name = None
+            
+            if lowered.startswith('*node'):
+                current_block = 'node'
+            elif lowered.startswith('*element'):
+                current_block = 'element'
+                m_type = re.search(r'type=([a-zA-Z0-9_]+)', line_s, re.IGNORECASE)
+                m_set = re.search(r'elset=([a-zA-Z0-9_]+)', line_s, re.IGNORECASE)
+                current_elem_type = m_type.group(1).upper() if m_type else 'UNKNOWN'
+                current_set_name = m_set.group(1) if m_set else None
+                if current_set_name and current_set_name not in raw_elsets:
+                    raw_elsets[current_set_name] = []
+            elif lowered.startswith('*nset'):
+                current_block = 'nset'
+                m_set = re.search(r'nset=([a-zA-Z0-9_]+)', line_s, re.IGNORECASE)
+                if m_set:
+                    current_set_name = m_set.group(1)
+                    if current_set_name not in raw_nsets: raw_nsets[current_set_name] = []
+            elif lowered.startswith('*elset'):
+                current_block = 'elset'
+                m_set = re.search(r'elset=([a-zA-Z0-9_]+)', line_s, re.IGNORECASE)
+                if m_set:
+                    current_set_name = m_set.group(1)
+                    if current_set_name not in raw_elsets: raw_elsets[current_set_name] = []
+            else:
+                current_block = 'other'
+        else:
+            if current_block == 'node':
+                p = line_s.split(',')
+                if len(p) >= 3:
+                    try:
+                        n_id = int(p[0])
+                        nodes[n_id] = [float(x) for x in p[1:4]] if len(p)>=4 else [float(p[1]), float(p[2]), 0.0]
+                    except: pass
+            elif current_block == 'element':
+                p = line_s.split(',')
+                try:
+                    e_id = int(p[0])
+                    e_nodes = [int(x) for x in p[1:] if x.strip()]
+                    elements[e_id] = {'type': current_elem_type, 'nodes': e_nodes}
+                    if current_set_name:
+                        raw_elsets[current_set_name].append(str(e_id))
                 except: pass
+            elif current_block == 'nset':
+                if current_set_name:
+                    raw_nsets[current_set_name].extend([x.strip() for x in line_s.split(',') if x.strip()])
+            elif current_block == 'elset':
+                if current_set_name:
+                    raw_elsets[current_set_name].extend([x.strip() for x in line_s.split(',') if x.strip()])
 
-    # 2. Reformat ELSETs and perform centroid classification
-    out_lines = []
-    current_elset = None
+    # 2. Resolve sets (flatten hierarchies)
+    def flatten_set(raw_dict, name, visited=None):
+        if visited is None: visited = set()
+        if name in visited: return set()
+        visited.add(name)
+        
+        flat = set()
+        if name not in raw_dict: return flat
+        
+        for item in raw_dict[name]:
+            if item.isdigit():
+                flat.add(int(item))
+            elif item in raw_dict: # it's a reference to another set
+                flat.update(flatten_set(raw_dict, item, visited))
+        return flat
 
-    for line in lines:
-        lowered = line.lower()
-        if lowered.startswith('*element'):
-            m = re.search(r'elset=([a-zA-Z0-9_]+)', line, re.IGNORECASE)
-            if m:
-                current_elset = m.group(1)
-                if current_elset not in elsets: elsets[current_elset] = []
-                # Strip ELSET= from the line (standard Abaqus orphan mesh format)
-                line = re.sub(r',\s*elset=[a-zA-Z0-9_]+', '', line, flags=re.IGNORECASE)
-            else: current_elset = None
-        elif line.startswith('*') and not lowered.startswith('*element'):
-            current_elset = None
+    flat_nsets = {}
+    for name in raw_nsets.keys():
+        flat_nsets[name] = flatten_set(raw_nsets, name)
+        
+    flat_elsets = {}
+    for name in raw_elsets.keys():
+        flat_elsets[name] = flatten_set(raw_elsets, name)
 
-        if current_elset and not line.startswith('*') and line.strip():
-            p = line.split(',')
-            try:
-                elem_id = int(p[0])
-                elem_nodes = [int(x) for x in p[1:] if x.strip()]
-                target_set = current_elset
+    # 3. Identify valid physical groups (we want to keep these)
+    # Exclude internal Gmsh names like 'Line2', 'Surface1', 'Volume3'
+    valid_nset_patterns = r'^(FE|BD|MD|PAD|BOUN_.*|iface)$'
+    valid_elset_patterns = r'^(FE|BD|MD|PAD)$'
+    
+    keep_nsets = {name: items for name, items in flat_nsets.items() if re.match(valid_nset_patterns, name) and items}
+    keep_elsets = {name: items for name, items in flat_elsets.items() if re.match(valid_elset_patterns, name) and items}
 
-                # CENTROID LOGIC for full_elem_bridge = False
-                if not full_bridge and bridge_cellset and current_elset == 'FE':
-                    valid = [n for n in elem_nodes if n in nodes]
-                    if valid:
-                        cx = sum(nodes[n][0] for n in valid) / len(valid)
-                        cy = sum(nodes[n][1] for n in valid) / len(valid)
-                        cz = sum(nodes[n][2] for n in valid) / len(valid)
-                        if is_2d: cx, cy, cz = map_3d(cx, cy)
-                        tol_c = 1e-5
-                        if (l_min[0]-tol_c <= cx <= l_max[0]+tol_c and
-                            l_min[1]-tol_c <= cy <= l_max[1]+tol_c and
-                            l_min[2]-tol_c <= cz <= l_max[2]+tol_c):
-                            target_set = 'BD'
+    # CENTROID LOGIC for full_elem_bridge = False
+    if not full_bridge and bridge_cellset and 'FE' in keep_elsets:
+        new_bd = set()
+        new_fe = set()
+        tol_c = 1e-5
+        for e_id in keep_elsets['FE']:
+            e_nodes = elements[e_id]['nodes']
+            valid = [n for n in e_nodes if n in nodes]
+            if valid:
+                cx = sum(nodes[n][0] for n in valid) / len(valid)
+                cy = sum(nodes[n][1] for n in valid) / len(valid)
+                cz = sum(nodes[n][2] for n in valid) / len(valid)
+                if is_2d: cx, cy, cz = map_3d(cx, cy)
+                if (l_min[0]-tol_c <= cx <= l_max[0]+tol_c and
+                    l_min[1]-tol_c <= cy <= l_max[1]+tol_c and
+                    l_min[2]-tol_c <= cz <= l_max[2]+tol_c):
+                    new_bd.add(e_id)
+                else:
+                    new_fe.add(e_id)
+        
+        keep_elsets['FE'] = new_fe
+        if new_bd:
+            if 'BD' not in keep_elsets: keep_elsets['BD'] = set()
+            keep_elsets['BD'].update(new_bd)
 
-                if target_set not in elsets: elsets[target_set] = []
-                elsets[target_set].append(elem_id)
-            except: pass
-
-        out_lines.append(line)
-
-    # 3. Append explicit *Elset blocks at the end of the file
-    for set_name, elem_ids in elsets.items():
-        if not elem_ids: continue
-        out_lines.append(f"*Elset, elset={set_name}\n")
-        for i in range(0, len(elem_ids), 16):
-            out_lines.append(", ".join(map(str, elem_ids[i:i+16])) + "\n")
-
-    with open(inp_path, 'w') as f: f.writelines(out_lines)
+    # 4. Filter elements: only keep elements that are part of SOME kept elset
+    kept_element_ids = set()
+    for items in keep_elsets.values():
+        kept_element_ids.update(items)
+        
+    # 5. Re-index nodes and elements to be strictly 1-based and contiguous
+    kept_node_ids = set()
+    for e_id in kept_element_ids:
+        kept_node_ids.update(elements[e_id]['nodes'])
+        
+    node_mapping = {old_id: new_id for new_id, old_id in enumerate(sorted(kept_node_ids), 1)}
+    element_mapping = {old_id: new_id for new_id, old_id in enumerate(sorted(kept_element_ids), 1)}
+    
+    new_keep_elsets = {}
+    for name, items in keep_elsets.items():
+        new_keep_elsets[name] = {element_mapping[e_id] for e_id in items if e_id in element_mapping}
+        
+    new_keep_nsets = {}
+    for name, items in keep_nsets.items():
+        new_keep_nsets[name] = {node_mapping[n_id] for n_id in items if n_id in node_mapping}
+        
+    keep_elsets = new_keep_elsets
+    keep_nsets = new_keep_nsets
+        
+    # 6. Write the clean INP file
+    out_lines = ["*Heading\n", "** Cleaned by FEMDcoupler\n"]
+    
+    out_lines.append("*Node\n")
+    for old_id in sorted(kept_node_ids):
+        coords = nodes[old_id]
+        new_id = node_mapping[old_id]
+        out_lines.append(f"{new_id}, {coords[0]:.6g}, {coords[1]:.6g}, {coords[2]:.6g}\n")
+        
+    # Group kept elements by type and map Gmsh element types to match Abaqus backend
+    type_mapping = {
+        'CPS3': 'CPE3',
+        'CPS4': 'CPE4',
+        'CPS8': 'CPE8'
+    }
+    
+    elems_by_type = {}
+    for old_id in kept_element_ids:
+        etype = elements[old_id]['type']
+        etype = type_mapping.get(etype, etype) # Map to CPE if applicable
+        if etype not in elems_by_type: elems_by_type[etype] = []
+        elems_by_type[etype].append(old_id)
+        
+    for etype in sorted(elems_by_type.keys()):
+        out_lines.append(f"*Element, type={etype}\n")
+        for old_id in sorted(elems_by_type[etype]):
+            new_id = element_mapping[old_id]
+            mapped_nodes = [node_mapping[n] for n in elements[old_id]['nodes']]
+            n_str = ", ".join(map(str, mapped_nodes))
+            out_lines.append(f"{new_id}, {n_str}\n")
+            
+    # Write Nsets
+    for name in sorted(keep_nsets.keys()):
+        out_lines.append(f"*Nset, nset={name}\n")
+        items = sorted(list(keep_nsets[name]))
+        for i in range(0, len(items), 16):
+            out_lines.append(", ".join(map(str, items[i:i+16])) + "\n")
+            
+    # Write Elsets
+    for name in sorted(keep_elsets.keys()):
+        out_lines.append(f"*Elset, elset={name}\n")
+        items = sorted(list(keep_elsets[name]))
+        for i in range(0, len(items), 16):
+            out_lines.append(", ".join(map(str, items[i:i+16])) + "\n")
+            
+    with open(inp_path, 'w') as f:
+        f.writelines(out_lines)
 
 postprocess_inp(inp_filepath, params, l_min, l_max, is_2d)
 

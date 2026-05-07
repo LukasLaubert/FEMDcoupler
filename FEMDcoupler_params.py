@@ -24,7 +24,7 @@ class ParamConfig:
     pbc_direction = 2  # direction of periodic boundary conditions; 1: x, 2: y, 3: z
 
     # --- FE REGION & PARTITION PARAMETERS ---
-    fe_element_shape = "hex"       # "hex" (structured Hex/Quad) or "tet" (unstructured Tet/Tri (recommended for mesh coarsening))
+    fe_element_shape = "quad"       # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))
     bridge_thickness = 12  # FE extends this much into MD box, creating the BD
     default_mesh_size = 10  # default mesh size, which is automatically adapted to match the domain sizes well
     mesh_coarsening_factor = 3     # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1 # NOT IMPLEMENTED

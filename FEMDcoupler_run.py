@@ -9,6 +9,10 @@ def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
         params = json.load(f)
         
+    shape = str(params.get('fe_element_shape', 'hex')).lower()
+    if shape not in ('hex', 'quad', 'tet', 'tri'):
+        raise ValueError("Invalid fe_element_shape '{}'. Must be one of: 'hex', 'quad', 'tet', 'tri'.".format(shape))
+        
     def fe_print(msg, end="\n"):
         sys.stdout.write(msg + end)
         sys.stdout.flush()
@@ -97,7 +101,7 @@ def execute_fe_worker(json_file):
 
         if params.get('dPBC_correction', True):
             fe_dim = str(params.get('fe_dimensionality', '3d')).lower()
-            is_hex = str(params.get('fe_element_shape', 'hex')).lower() == 'hex'
+            is_hex = str(params.get('fe_element_shape', 'hex')).lower() in ('hex', 'quad')
             is_burrito = params.get('circular_burrito_radius') is not None
             
             if not is_hex:

@@ -263,9 +263,14 @@ def _create_fe_atom_line(id, type_id, coords, style_info, template_parts):
     parts[style_info.type_idx - 1] = str(type_id)
     if style_info.mol_id_idx is not None: parts[style_info.mol_id_idx - 1] = "0"
     if style_info.q_idx is not None: parts[style_info.q_idx - 1] = "0.0"
-    parts[style_info.x_idx - 1] = "{:.15g}".format(coords[0])
-    parts[style_info.y_idx - 1] = "{:.15g}".format(coords[1])
-    parts[style_info.z_idx - 1] = "{:.15g}".format(coords[2])
+    # Ensure we have exactly 3 coordinates (pad with 0.0 if 2D)
+    full_coords = [0.0, 0.0, 0.0]
+    for i in range(min(len(coords), 3)):
+        full_coords[i] = coords[i]
+        
+    parts[style_info.x_idx - 1] = "{:.15g}".format(full_coords[0])
+    parts[style_info.y_idx - 1] = "{:.15g}".format(full_coords[1])
+    parts[style_info.z_idx - 1] = "{:.15g}".format(full_coords[2])
     
     return " ".join(parts)
 
@@ -456,8 +461,9 @@ def run_femd_merger():
         print("Output written to: {}".format(output_path))
 
     except Exception as e:
-        print("\nERROR: Process failed.")
+        print("\nERROR: FE/MD Merging Process failed.")
         print("Reason: {}".format(e))
+        sys.exit(1)
     finally:
         print("="*70)
 

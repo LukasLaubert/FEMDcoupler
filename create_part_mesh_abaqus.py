@@ -113,6 +113,8 @@ pbc_direction = params['pbc_direction']
 
 fe_dimensionality = str(params.get('fe_dimensionality', '3d')).lower()
 fe_element_shape = str(params.get('fe_element_shape', 'hex')).lower()
+if fe_element_shape == 'tri': fe_element_shape = 'tet'
+if fe_element_shape == 'quad': fe_element_shape = 'hex'
 
 dropped_axis = None
 kept_axes = [0, 1, 2] # x, y, z indices
