@@ -1,4 +1,4 @@
-# create_part_mesh.py generates exact conformal and periodic meshes using Gmsh (OpenCASCADE)
+# create_part_mesh_gmsh.py generates exact conformal and meshes using Gmsh (OpenCASCADE)
 
 import gmsh
 import json
@@ -79,6 +79,9 @@ burrito_radius = params.get('circular_burrito_radius')
 pbc_dir = params.get('pbc_direction', 3)
 bt = params['bridge_thickness']
 tol = params.get('tol', 1e-6)
+fe_element_shape = str(params.get('fe_element_shape', 'hex')).lower()
+if fe_element_shape == 'tri': fe_element_shape = 'tet'
+if fe_element_shape == 'quad': fe_element_shape = 'hex'
 
 falses = [i for i, v in enumerate(params['domain_min_coords']) if v is False] + [i for i, v in enumerate(params['domain_max_coords']) if v is False]
 falses = list(set(falses))
@@ -189,51 +192,10 @@ def make_box(cmin, cmax):
     return occ.addBox(cmin[0], cmin[1], cmin[2], cmax[0]-cmin[0], cmax[1]-cmin[1], cmax[2]-cmin[2])
 
 print("\nBuilding OpenCASCADE Constructive Solid Geometry...")
-
-if burrito_radius:
-    # Old script axes_map: pbc_dir 1→YZ, Up Y (X-cylinder); 2→XZ, Up Z (Y-cylinder); 3→XY, Up Y (Z-cylinder)
-    # Cylinder axis direction vector along pbc_dir, starting at pad_min along that axis
-    ax_c = pbc_dir - 1
-    cx, cy, cz = (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0
-# Create partition geometry: 2D=lines, 3D=planes — spanning the full cross-section
-cut_w, cut_s = params.get('cut_width', [None]*3), params.get('cut_shift', [None]*3)
-notch_width = params.get('notch_width')
-n_thick = n_norm = n_plane = n_shift = n_depth = 0
-
-# Collect ALL internal partition coordinates per axis
-pc = [set(), set(), set()]
-for i in range(3):
-    if md_min[i] > pad_min[i] + tol: pc[i].add(md_min[i])
-    if md_max[i] < pad_max[i] - tol: pc[i].add(md_max[i])
-if params.get('full_elem_bridge', True):
-    for i in range(3):
-        if l_min[i] > pad_min[i] + tol: pc[i].add(l_min[i])
-        if l_max[i] < pad_max[i] - tol: pc[i].add(l_max[i])
-for i in range(3):
-    if part_min[i] > pad_min[i] + tol: pc[i].add(part_min[i])
-    if part_max[i] < pad_max[i] - tol: pc[i].add(part_max[i])
-for i in range(3):
-    if cut_w[i] is not None:
-        cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
-        center = (pad_min[i] + pad_max[i]) / 2.0
-        p1, p2 = center + cs - cw/2.0, center + cs + cw/2.0
-        if p1 > pad_min[i] + tol: pc[i].add(p1)
-        if p2 < pad_max[i] - tol: pc[i].add(p2)
-if notch_width is not None and (not is_2d or (params['notch_normal'] - 1) != dropped_axis):
-    n_thick = max(abs(notch_width), tol)
-    n_norm = params['notch_normal'] - 1
-    n_plane = abs(params['notch_plane']) - 1
-    n_shift = params.get('notch_shift') or 0.0
-    n_depth_raw = params.get('notch_depth')
-    n_depth = (pad_max[n_plane] - pad_min[n_plane])/2.0 if n_depth_raw is None else abs(n_depth_raw)
-    norm_center = (pad_min[n_norm] + pad_max[n_norm]) / 2.0
-    p1, p2 = norm_center + n_shift - n_thick/2.0, norm_center + n_shift + n_thick/2.0
-    if p1 > pad_min[n_norm] + tol: pc[n_norm].add(p1)
-    if p2 < pad_max[n_norm] - tol: pc[n_norm].add(p2)
-    dc = (pad_max[n_plane] - n_depth) if params['notch_plane'] > 0 else (pad_min[n_plane] + n_depth)
-    if dc > pad_min[n_plane] + tol and dc < pad_max[n_plane] - tol: pc[n_plane].add(dc)
-
-m = params['default_mesh_size'] * 10  # large margin ensures cutters fully span geometry
+sectioning = str(params.get('sectioning', 'auto')).lower()
+if sectioning == 'auto':
+    sectioning = 'csg' if fe_element_shape == 'tet' else 'datum'
+    print("  Sectioning set to 'auto': resolved to '{}' based on element shape '{}'".format(sectioning, fe_element_shape))
 
 if burrito_radius and not is_2d:
     ax_c = pbc_dir - 1
@@ -245,40 +207,145 @@ if burrito_radius and not is_2d:
                            pad_max[ax_c]-pad_min[ax_c] if ax_c==2 else 0,
                            burrito_radius)
 else:
-    v_fe = make_box(pad_min, pad_max) if not is_2d else occ.addDisk(map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[0], map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[1], 0, burrito_radius, burrito_radius) if burrito_radius else make_box(pad_min, pad_max)
+    if is_2d and burrito_radius:
+        v_fe = occ.addDisk(map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[0], map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[1], 0, burrito_radius, burrito_radius)
+    else:
+        v_fe = make_box(pad_min, pad_max)
 
-# Build datum planes from pc[] and fragment — works for both cylinder and box
-plane_entities = []
-for axis in range(3):
-    if is_2d and axis == dropped_axis: continue
-    for coord in sorted(pc[axis]):
-        if is_2d:
-            coords_2d = [[0.0, 0.0], [0.0, 0.0]]
-            ref_axis = kept_axes.index(axis)  # 0 or 1 in 2D space
-            other_ref = 1 - ref_axis
-            coords_2d[0][ref_axis] = coord; coords_2d[0][other_ref] = pad_min[kept_axes[other_ref]] - m
-            coords_2d[1][ref_axis] = coord; coords_2d[1][other_ref] = pad_max[kept_axes[other_ref]] + m
-            p1 = occ.addPoint(coords_2d[0][0], coords_2d[0][1], 0)
-            p2 = occ.addPoint(coords_2d[1][0], coords_2d[1][1], 0)
-            plane_entities.append((1, occ.addLine(p1, p2)))
+if sectioning == 'csg':
+    print("  Using Localized CSG Sectioning (no infinite datum planes).")
+    cut_w, cut_s = params.get('cut_width', [None]*3), params.get('cut_shift', [None]*3)
+    notch_width = params.get('notch_width')
+    m = params['default_mesh_size'] * 10
+    
+    vols_to_fragment = [(dim, v_fe)]
+    
+    def add_intersected_box(bmin, bmax):
+        copies = occ.copy([(dim, v_fe)])
+        box = make_box(bmin, bmax)
+        out, _ = occ.intersect(copies, [(dim, box)])
+        if out: vols_to_fragment.extend(out)
+        
+    add_intersected_box(part_min, part_max)
+    if params.get('full_elem_bridge', True): add_intersected_box(l_min, l_max)
+    add_intersected_box(md_min, md_max)
+    
+    cut_vols = []
+    for i in range(3):
+        if cut_w[i] is not None:
+            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
+            center = (pad_min[i] + pad_max[i]) / 2.0
+            cmin, cmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
+            cmin[i] = center + cs - cw/2.0
+            cmax[i] = center + cs + cw/2.0
+            cut_vols.append((dim, make_box(cmin, cmax)))
+            
+    if notch_width is not None and (not is_2d or (params['notch_normal'] - 1) != dropped_axis):
+        n_thick = max(abs(notch_width), tol)
+        n_norm = params['notch_normal'] - 1
+        n_plane = abs(params['notch_plane']) - 1
+        n_shift = params.get('notch_shift') or 0.0
+        n_depth_raw = params.get('notch_depth')
+        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
+        if n_depth_raw is None:
+            md_center_plane = (l_min[n_plane] + l_max[n_plane]) / 2.0
+            n_depth = abs(surf - md_center_plane)
         else:
-            if axis == 0:
-                pts = [occ.addPoint(coord, pad_min[1]-m, pad_min[2]-m), occ.addPoint(coord, pad_max[1]+m, pad_min[2]-m),
-                       occ.addPoint(coord, pad_max[1]+m, pad_max[2]+m), occ.addPoint(coord, pad_min[1]-m, pad_max[2]+m)]
-            elif axis == 1:
-                pts = [occ.addPoint(pad_min[0]-m, coord, pad_min[2]-m), occ.addPoint(pad_max[0]+m, coord, pad_min[2]-m),
-                       occ.addPoint(pad_max[0]+m, coord, pad_max[2]+m), occ.addPoint(pad_min[0]-m, coord, pad_max[2]+m)]
-            else:
-                pts = [occ.addPoint(pad_min[0]-m, pad_min[1]-m, coord), occ.addPoint(pad_max[0]+m, pad_min[1]-m, coord),
-                       occ.addPoint(pad_max[0]+m, pad_max[1]+m, coord), occ.addPoint(pad_min[0]-m, pad_max[1]+m, coord)]
-            lines = [occ.addLine(pts[j], pts[(j+1)%4]) for j in range(4)]
-            wire = occ.addCurveLoop(lines)
-            plane_entities.append((2, occ.addPlaneSurface([wire])))
+            n_depth = abs(n_depth_raw)
+        norm_center = (pad_min[n_norm] + pad_max[n_norm]) / 2.0
+        
+        cmin, cmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
+        cmin[n_norm] = norm_center + n_shift - n_thick/2.0
+        cmax[n_norm] = norm_center + n_shift + n_thick/2.0
+        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
+        if params['notch_plane'] > 0:
+            cmin[n_plane], cmax[n_plane] = surf - n_depth, surf + m
+        else:
+            cmin[n_plane], cmax[n_plane] = surf - m, surf + n_depth
+        cut_vols.append((dim, make_box(cmin, cmax)))
+        
+    for cv in cut_vols:
+        copies = occ.copy([(dim, v_fe)])
+        out, _ = occ.intersect(copies, [cv])
+        if out: vols_to_fragment.extend(out)
 
-print(f"Partitioning with {len(plane_entities)} datum planes ({len(pc[0])}x + {len(pc[1])}y + {len(pc[2])}z)...")
-if plane_entities:
-    occ.fragment([(dim, v_fe)], plane_entities)
-occ.synchronize()
+    occ.fragment([(dim, v_fe)], vols_to_fragment[1:])
+    occ.synchronize()
+
+else:
+    print("  Using Global Datum Plane Sectioning (grid slicing).")
+    cut_w, cut_s = params.get('cut_width', [None]*3), params.get('cut_shift', [None]*3)
+    notch_width = params.get('notch_width')
+    n_thick = n_norm = n_plane = n_shift = n_depth = 0
+    pc = [set(), set(), set()]
+    for i in range(3):
+        if md_min[i] > pad_min[i] + tol: pc[i].add(md_min[i])
+        if md_max[i] < pad_max[i] - tol: pc[i].add(md_max[i])
+    if params.get('full_elem_bridge', True):
+        for i in range(3):
+            if l_min[i] > pad_min[i] + tol: pc[i].add(l_min[i])
+            if l_max[i] < pad_max[i] - tol: pc[i].add(l_max[i])
+    for i in range(3):
+        if part_min[i] > pad_min[i] + tol: pc[i].add(part_min[i])
+        if part_max[i] < pad_max[i] - tol: pc[i].add(part_max[i])
+    for i in range(3):
+        if cut_w[i] is not None:
+            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
+            center = (pad_min[i] + pad_max[i]) / 2.0
+            p1, p2 = center + cs - cw/2.0, center + cs + cw/2.0
+            if p1 > pad_min[i] + tol: pc[i].add(p1)
+            if p2 < pad_max[i] - tol: pc[i].add(p2)
+    if notch_width is not None and (not is_2d or (params['notch_normal'] - 1) != dropped_axis):
+        n_thick = max(abs(notch_width), tol)
+        n_norm = params['notch_normal'] - 1
+        n_plane = abs(params['notch_plane']) - 1
+        n_shift = params.get('notch_shift') or 0.0
+        n_depth_raw = params.get('notch_depth')
+        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
+        if n_depth_raw is None:
+            md_center_plane = (l_min[n_plane] + l_max[n_plane]) / 2.0
+            n_depth = abs(surf - md_center_plane)
+        else:
+            n_depth = abs(n_depth_raw)
+        norm_center = (pad_min[n_norm] + pad_max[n_norm]) / 2.0
+        p1, p2 = norm_center + n_shift - n_thick/2.0, norm_center + n_shift + n_thick/2.0
+        if p1 > pad_min[n_norm] + tol: pc[n_norm].add(p1)
+        if p2 < pad_max[n_norm] - tol: pc[n_norm].add(p2)
+        dc = (pad_max[n_plane] - n_depth) if params['notch_plane'] > 0 else (pad_min[n_plane] + n_depth)
+        if dc > pad_min[n_plane] + tol and dc < pad_max[n_plane] - tol: pc[n_plane].add(dc)
+
+    m = params['default_mesh_size'] * 10  # large margin ensures cutters fully span geometry
+    plane_entities = []
+    for axis in range(3):
+        if is_2d and axis == dropped_axis: continue
+        for coord in sorted(pc[axis]):
+            if is_2d:
+                coords_2d = [[0.0, 0.0], [0.0, 0.0]]
+                ref_axis = kept_axes.index(axis)  # 0 or 1 in 2D space
+                other_ref = 1 - ref_axis
+                coords_2d[0][ref_axis] = coord; coords_2d[0][other_ref] = pad_min[kept_axes[other_ref]] - m
+                coords_2d[1][ref_axis] = coord; coords_2d[1][other_ref] = pad_max[kept_axes[other_ref]] + m
+                p1 = occ.addPoint(coords_2d[0][0], coords_2d[0][1], 0)
+                p2 = occ.addPoint(coords_2d[1][0], coords_2d[1][1], 0)
+                plane_entities.append((1, occ.addLine(p1, p2)))
+            else:
+                if axis == 0:
+                    pts = [occ.addPoint(coord, pad_min[1]-m, pad_min[2]-m), occ.addPoint(coord, pad_max[1]+m, pad_min[2]-m),
+                           occ.addPoint(coord, pad_max[1]+m, pad_max[2]+m), occ.addPoint(coord, pad_min[1]-m, pad_max[2]+m)]
+                elif axis == 1:
+                    pts = [occ.addPoint(pad_min[0]-m, coord, pad_min[2]-m), occ.addPoint(pad_max[0]+m, coord, pad_min[2]-m),
+                           occ.addPoint(pad_max[0]+m, coord, pad_max[2]+m), occ.addPoint(pad_min[0]-m, coord, pad_max[2]+m)]
+                else:
+                    pts = [occ.addPoint(pad_min[0]-m, pad_min[1]-m, coord), occ.addPoint(pad_max[0]+m, pad_min[1]-m, coord),
+                           occ.addPoint(pad_max[0]+m, pad_max[1]+m, coord), occ.addPoint(pad_min[0]-m, pad_max[1]+m, coord)]
+                lines = [occ.addLine(pts[j], pts[(j+1)%4]) for j in range(4)]
+                wire = occ.addCurveLoop(lines)
+                plane_entities.append((2, occ.addPlaneSurface([wire])))
+
+    print(f"  Partitioning with {len(plane_entities)} datum planes ({len(pc[0])}x + {len(pc[1])}y + {len(pc[2])}z)...")
+    if plane_entities:
+        occ.fragment([(dim, v_fe)], plane_entities)
+    occ.synchronize()
 
 # ==============================================================================
 # Set Classification & Void Removal
@@ -286,45 +353,70 @@ occ.synchronize()
 print("Classifying resulting volumes into Physical Groups...")
 groups = {'FE': [], 'BD': [], 'MD':[], 'PAD':[], 'EMPTY':[]}
 
-def in_box(c, bmin, bmax): return bmin - tol <= c <= bmax + tol
-
-def check_region(c, rmin, rmax):
-    return all(in_box(c[i], rmin[i], rmax[i]) for i in range(3))
-
 for entity in gmsh.model.getEntities(dim):
     tag = entity[1]
-    cm_r = occ.getCenterOfMass(dim, tag)
-    c = map_3d(cm_r[0], cm_r[1]) if is_2d else cm_r
+    # Use bounding box for robust classification of CSG fragments
+    bb = gmsh.model.getBoundingBox(dim, tag)
+    bmin_raw, bmax_raw = [bb[0], bb[1], bb[2]], [bb[3], bb[4], bb[5]]
+
+    def is_contained(rmin, rmax):
+        """Check if entity bounding box is fully within [rmin, rmax] (with tolerance)."""
+        ebmin = list(map_3d(bmin_raw[0], bmin_raw[1])) if is_2d else bmin_raw
+        ebmax = list(map_3d(bmax_raw[0], bmax_raw[1])) if is_2d else bmax_raw
+        return all(ebmin[i] >= rmin[i] - tol for i in range(3)) and \
+               all(ebmax[i] <= rmax[i] + tol for i in range(3))
 
     is_empty = False
     for i in range(3):
         if cut_w[i] is not None:
+            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
             center = (pad_min[i] + pad_max[i]) / 2.0
-            if in_box(c[i], center + (cut_s[i] or 0.0) - max(abs(cut_w[i]), tol)/2.0, center + (cut_s[i] or 0.0) + max(abs(cut_w[i]), tol)/2.0): is_empty = True
+            # Cut logic: check if entity is inside the cut box
+            cbmin, cbmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
+            cbmin[i], cbmax[i] = center + cs - cw/2.0, center + cs + cw/2.0
+            if is_contained(cbmin, cbmax): is_empty = True
             
     if notch_width is not None and not is_empty:
-        norm_c = (pad_min[n_norm] + pad_max[n_norm])/2.0
-        if in_box(c[n_norm], norm_c + n_shift - n_thick/2.0, norm_c + n_shift + n_thick/2.0):
-            surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
-            if (params['notch_plane'] > 0 and in_box(c[n_plane], surf - n_depth, surf)) or \
-               (params['notch_plane'] < 0 and in_box(c[n_plane], surf, surf + n_depth)): is_empty = True
+        n_thick, n_shift = max(abs(notch_width), tol), params.get('notch_shift') or 0.0
+        n_norm = params['notch_normal'] - 1
+        n_plane = abs(params['notch_plane']) - 1
+        n_depth_raw = params.get('notch_depth')
+        n_depth = (pad_max[n_plane] - pad_min[n_plane])/2.0 if n_depth_raw is None else abs(n_depth_raw)
+        norm_center = (pad_min[n_norm] + pad_max[n_norm])/2.0
+        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
+        
+        nbmin, nbmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
+        nbmin[n_norm], nbmax[n_norm] = norm_center + n_shift - n_thick/2.0, norm_center + n_shift + n_thick/2.0
+        if params['notch_plane'] > 0:
+            nbmin[n_plane], nbmax[n_plane] = surf - n_depth, surf + m
+        else:
+            nbmin[n_plane], nbmax[n_plane] = surf - m, surf + n_depth
+        
+        if is_contained(nbmin, nbmax): is_empty = True
 
     if is_empty: groups['EMPTY'].append(tag)
-    elif check_region(c, md_min, md_max): groups['MD'].append(tag)
-    elif params.get('full_elem_bridge', True) and check_region(c, l_min, l_max): 
+    elif is_contained(md_min, md_max): groups['MD'].append(tag)
+    elif params.get('full_elem_bridge', True) and is_contained(l_min, l_max): 
         groups['BD'].append(tag) 
-    elif check_region(c, part_min, part_max): groups['FE'].append(tag)
-    else: groups['PAD'].append(tag)
+    elif is_contained(part_min, part_max): groups['FE'].append(tag)
+    elif is_contained(pad_min, pad_max): groups['PAD'].append(tag)
+    else: groups['EMPTY'].append(tag)
+# Merge BD into FE if bridge_cellset is not requested (must happen before PhysicalGroup creation)
+if not params.get('bridge_cellset') and groups['BD']:
+    groups['FE'].extend(groups['BD'])
+    groups['BD'] = []
 
 for name, tags in groups.items():
     if not tags: continue
     if name == 'EMPTY' and not params.get('mesh_cutout_region'):
+        print(f"  Removing EMPTY regions ({len(tags)} entities)")
         occ.remove([(dim, t) for t in tags], recursive=False)
     elif name == 'MD' and not params.get('mesh_md_region'):
+        print(f"  Removing MD regions ({len(tags)} entities)")
         occ.remove([(dim, t) for t in tags], recursive=False)
     else:
-        if name == 'BD' and not params.get('bridge_cellset'): groups['FE'].extend(tags)
-        else: gmsh.model.addPhysicalGroup(dim, tags, name=name)
+        gmsh.model.addPhysicalGroup(dim, tags, name=name)
+        print(f"Created Physical Group '{name}' ({len(tags)} entities)")
 occ.synchronize()
 
 if params.get('have_iface'):
@@ -335,6 +427,7 @@ if params.get('have_iface'):
             iface_tags.append(surf[1])
     if iface_tags:
         gmsh.model.addPhysicalGroup(dim-1, iface_tags, name="iface")  # pure nodeset
+        print(f"Created Physical Group 'iface' ({len(iface_tags)} entities)")
 
 # ==============================================================================
 # Boundary Node Sets (exclude surfaces that belong ONLY to PAD elements — like old script)
@@ -350,35 +443,53 @@ def is_boun_entity_non_pad(ent_tag):
     adj_vols = gmsh.model.getAdjacencies(boun_dim, ent_tag)[0]
     return any(v not in pad_vol_set for v in adj_vols)
 
+# Compute geometry-derived search bounds (must cover the entire domain for arbitrarily large models)
+if is_2d:
+    _sb_min = list(map_2d(pad_min))
+    _sb_max = list(map_2d(pad_max))
+else:
+    _sb_min = list(pad_min)
+    _sb_max = list(pad_max)
+_sb_margin = max(abs(_sb_max[k] - _sb_min[k]) for k in range(3)) * 0.1 + 1.0
+for k in range(3):
+    _sb_min[k] -= _sb_margin
+    _sb_max[k] += _sb_margin
+
 for i, ax in enumerate(axes):
     if is_2d and i == dropped_axis: continue
     if burrito_radius and i != pbc_dir - 1: continue
 
     if is_2d:
-        ax0, ax1 = kept_axes[0], kept_axes[1]
-        ref = kept_axes.index(i)  # 0 or 1 in 2D space
-        oth = 1 - ref
-        lo_coord = [pad_min[kept_axes[0]], pad_min[kept_axes[1]]]; lo_coord[ref] = part_min[i]
-        hi_coord = [pad_max[kept_axes[0]], pad_max[kept_axes[1]]]; hi_coord[ref] = part_max[i]
-        oth_min = pad_min[kept_axes[oth]]; oth_max = pad_max[kept_axes[oth]]
-        lo_min_xy = [lo_coord[0] if ref==0 else oth_min - tol, lo_coord[1] if ref==1 else oth_min - tol]
-        lo_max_xy = [lo_coord[0] + tol if ref==0 else oth_max + tol, lo_coord[1] + tol if ref==1 else oth_max + tol]
-        hi_min_xy = [hi_coord[0] - tol if ref==0 else oth_min - tol, hi_coord[1] - tol if ref==1 else oth_min - tol]
-        hi_max_xy = [hi_coord[0] + tol if ref==0 else oth_max + tol, hi_coord[1] + tol if ref==1 else oth_max + tol]
-        lo_b = gmsh.model.getEntitiesInBoundingBox(lo_min_xy[0]-tol, lo_min_xy[1]-tol, -tol, lo_max_xy[0]+tol, lo_max_xy[1]+tol, tol, dim=boun_dim)
-        hi_b = gmsh.model.getEntitiesInBoundingBox(hi_min_xy[0]-tol, hi_min_xy[1]-tol, -tol, hi_max_xy[0]+tol, hi_max_xy[1]+tol, tol, dim=boun_dim)
+        ref = kept_axes.index(i)
+        lo_b_min, lo_b_max = list(_sb_min), list(_sb_max)
+        hi_b_min, hi_b_max = list(_sb_min), list(_sb_max)
+        lo_b_min[ref] = part_min[i] - tol
+        lo_b_max[ref] = part_min[i] + tol
+        hi_b_min[ref] = part_max[i] - tol
+        hi_b_max[ref] = part_max[i] + tol
+        # Z in 2D mapped space is always 0
+        lo_b_min[2] = -tol; lo_b_max[2] = tol
+        hi_b_min[2] = -tol; hi_b_max[2] = tol
+        lo_b = gmsh.model.getEntitiesInBoundingBox(*(lo_b_min + lo_b_max), dim=boun_dim)
+        hi_b = gmsh.model.getEntitiesInBoundingBox(*(hi_b_min + hi_b_max), dim=boun_dim)
     else:
-        lo_b = gmsh.model.getEntitiesInBoundingBox(
-            part_min[0]-tol if i==0 else pad_min[0]-tol, part_min[1]-tol if i==1 else pad_min[1]-tol, part_min[2]-tol if i==2 else pad_min[2]-tol,
-            part_min[0]+tol if i==0 else pad_max[0]+tol, part_min[1]+tol if i==1 else pad_max[1]+tol, part_min[2]+tol if i==2 else pad_max[2]+tol, dim=boun_dim)
-        hi_b = gmsh.model.getEntitiesInBoundingBox(
-            part_max[0]-tol if i==0 else pad_min[0]-tol, part_max[1]-tol if i==1 else pad_min[1]-tol, part_max[2]-tol if i==2 else pad_min[2]-tol,
-            part_max[0]+tol if i==0 else pad_max[0]+tol, part_max[1]+tol if i==1 else pad_max[1]+tol, part_max[2]+tol if i==2 else pad_max[2]+tol, dim=boun_dim)
+        lo_b_min, lo_b_max = list(_sb_min), list(_sb_max)
+        hi_b_min, hi_b_max = list(_sb_min), list(_sb_max)
+        lo_b_min[i] = part_min[i] - tol
+        lo_b_max[i] = part_min[i] + tol
+        hi_b_min[i] = part_max[i] - tol
+        hi_b_max[i] = part_max[i] + tol
+        lo_b = gmsh.model.getEntitiesInBoundingBox(*(lo_b_min + lo_b_max), dim=boun_dim)
+        hi_b = gmsh.model.getEntitiesInBoundingBox(*(hi_b_min + hi_b_max), dim=boun_dim)
 
     lo_tags = [e[1] for e in lo_b if is_boun_entity_non_pad(e[1])]
     hi_tags = [e[1] for e in hi_b if is_boun_entity_non_pad(e[1])]
-    if lo_tags: gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"BOUN_{ax}lo")
-    if hi_tags: gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"BOUN_{ax}hi")
+    if lo_tags: 
+        gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"BOUN_{ax}lo")
+        print(f"Created Physical Group 'BOUN_{ax}lo' ({len(lo_tags)} entities)")
+    if hi_tags: 
+        gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"BOUN_{ax}hi")
+        print(f"Created Physical Group 'BOUN_{ax}hi' ({len(hi_tags)} entities)")
 
 # ==============================================================================
 # Meshing Fields & Generation
@@ -386,7 +497,7 @@ for i, ax in enumerate(axes):
 print("\nConfiguring Mesh Sizing and Fields...")
 mesh_size = params['default_mesh_size']
 coarsening = params.get('mesh_coarsening_factor') or 1.0
-is_hex = str(params.get('fe_element_shape', 'hex')).lower() in ('hex', 'quad')
+is_hex = (fe_element_shape == 'hex')
 
 gmsh.option.setNumber("Mesh.SaveGroupsOfNodes", 1)
 
@@ -463,6 +574,10 @@ else:
         print(f"  Unstructured tet mesh (size={mesh_size})")
         base_size = mesh_size
         gmsh.option.setNumber("Mesh.Algorithm", 6)   # Frontal-Delaunay
+        # Enable element optimization to fix thin slivers in the transition zone
+        gmsh.option.setNumber("Mesh.Optimize", 1)         
+        gmsh.option.setNumber("Mesh.OptimizeNetgen", 1)   
+        gmsh.option.setNumber("Mesh.Smoothing", 10)       
     
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
@@ -471,22 +586,55 @@ else:
     gmsh.option.setNumber("Mesh.MeshSizeMin", base_size)
     gmsh.option.setNumber("Mesh.MeshSizeMax", base_size if coarsening == 1.0 else base_size * coarsening)
 
+    # --- Enforce fine mesh on all CSG partition vertices inside the LAMMPS box ---
+    # CSG fragmentation creates geometric points at partition boundaries. With
+    # MeshSizeFromPoints=0, these vertices carry no size constraint, so the mesher
+    # freely decides element sizes in the thin BD shell. Explicitly setting the size
+    # on every geometric point inside l_min/l_max forces the mesher to honor base_size
+    # on these vertices, which propagates correctly into the BD interior elements.
+    cmin_mapped = map_2d(l_min) if is_2d else l_min
+    cmax_mapped = map_2d(l_max) if is_2d else l_max
+    fine_pts = gmsh.model.getEntitiesInBoundingBox(
+        min(cmin_mapped[0], cmax_mapped[0]) - tol,
+        min(cmin_mapped[1], cmax_mapped[1]) - tol,
+        min(cmin_mapped[2], cmax_mapped[2]) - tol,
+        max(cmin_mapped[0], cmax_mapped[0]) + tol,
+        max(cmin_mapped[1], cmax_mapped[1]) + tol,
+        max(cmin_mapped[2], cmax_mapped[2]) + tol,
+        dim=0)
+    if fine_pts:
+        gmsh.model.mesh.setSize(fine_pts, base_size)
+        print(f"  Pinned {len(fine_pts)} geometric points inside LAMMPS box to size={base_size}")
+
     if coarsening != 1.0:
         gmsh.model.mesh.field.add("Box", 1)
         gmsh.model.mesh.field.setNumber(1, "VIn", base_size)
         gmsh.model.mesh.field.setNumber(1, "VOut", base_size * coarsening)
-        if params.get('mesh_coarsening_variant', 'step_fine') == 'step_coarse': cmin_f, cmax_f = md_min, md_max
-        else: cmin_f, cmax_f = l_min, l_max
-        cmin_mapped = map_2d(cmin_f) if is_2d else cmin_f
-        cmax_mapped = map_2d(cmax_f) if is_2d else cmax_f
+
         gmsh.model.mesh.field.setNumber(1, "XMin", min(cmin_mapped[0], cmax_mapped[0]) - tol)
         gmsh.model.mesh.field.setNumber(1, "XMax", max(cmin_mapped[0], cmax_mapped[0]) + tol)
         gmsh.model.mesh.field.setNumber(1, "YMin", min(cmin_mapped[1], cmax_mapped[1]) - tol)
         gmsh.model.mesh.field.setNumber(1, "YMax", max(cmin_mapped[1], cmax_mapped[1]) + tol)
         gmsh.model.mesh.field.setNumber(1, "ZMin", min(cmin_mapped[2], cmax_mapped[2]) - tol)
         gmsh.model.mesh.field.setNumber(1, "ZMax", max(cmin_mapped[2], cmax_mapped[2]) + tol)
-        gmsh.model.mesh.field.setNumber(1, "Thickness", base_size * 2)
+        
+        # Dynamically calculate transition thickness: use the SHORTEST distance from
+        # the fine box to any outer FE boundary. This ensures VOut is reached at the
+        # nearest boundary, and the mesh stays at full VOut beyond that distance toward
+        # farther boundaries — giving fast, uniform coarsening in all directions.
+        pad_min_mapped = map_2d(pad_min) if is_2d else pad_min
+        pad_max_mapped = map_2d(pad_max) if is_2d else pad_max
+        per_dir_thickness = [
+            max(pad_max_mapped[0] - cmax_mapped[0], cmin_mapped[0] - pad_min_mapped[0]),
+            max(pad_max_mapped[1] - cmax_mapped[1], cmin_mapped[1] - pad_min_mapped[1]),
+            max(pad_max_mapped[2] - cmax_mapped[2], cmin_mapped[2] - pad_min_mapped[2])]
+        # Filter out zero/tiny thicknesses (dropped axes in 2D, PBC directions)
+        positive_thicknesses = [t for t in per_dir_thickness if t > tol]
+        transition_thickness = min(positive_thicknesses) if positive_thicknesses else base_size * 2
+        
+        gmsh.model.mesh.field.setNumber(1, "Thickness", transition_thickness)
         gmsh.model.mesh.field.setAsBackgroundMesh(1)
+        print(f"  Box field: VIn={base_size}, VOut={base_size*coarsening:.1f}, Thickness={transition_thickness:.1f}")
 
 print("Generating Mesh...")
 # Robust generation: if transfinite volume is incompatible, reset and fall back to recombine-only for that volume
@@ -615,8 +763,8 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
 
     # 3. Identify valid physical groups (we want to keep these)
     # Exclude internal Gmsh names like 'Line2', 'Surface1', 'Volume3'
-    valid_nset_patterns = r'^(FE|BD|MD|PAD|BOUN_.*|iface)$'
-    valid_elset_patterns = r'^(FE|BD|MD|PAD)$'
+    valid_nset_patterns = r'^(FE|BD|MD|PAD|EMPTY|BOUN_.*|iface)$'
+    valid_elset_patterns = r'^(FE|BD|MD|PAD|EMPTY)$'
     
     keep_nsets = {name: items for name, items in flat_nsets.items() if re.match(valid_nset_patterns, name) and items}
     keep_elsets = {name: items for name, items in flat_elsets.items() if re.match(valid_elset_patterns, name) and items}
