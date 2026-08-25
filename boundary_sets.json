@@ -1,0 +1,29 @@
+[
+  {
+    "type": "point",
+    "name": "LOAD_NODE",
+    "boundary": "BOUN_xhi",
+    "coords": [0.0, -10.0, -20.0]
+  },
+  {
+    "type": "line",
+    "name": "SYMMETRY_EDGE",
+    "boundary": "BOUN_zlo",
+    "perpendicular_to": "x",
+    "coord": 25.0
+  },
+  {
+    "type": "strip",
+    "name": "ROLLER_PATH",
+    "boundary": "BOUN_zhi",
+    "parallel_to": "y",
+    "bounds": [100.0, 150.0]
+  },
+  {
+    "type": "patch",
+    "name": "CONTACT_AREA",
+    "boundary": "BOUN_xlo",
+    "center": [0.0, -10.0, 25.0],
+    "size": [0.0, 11.0, 10.0]
+  }
+]

@@ -478,6 +478,46 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
         else:
             print("    WARNING: Notch depth partition for {}-axis results in non-internal or zero-depth partition. Skipping this depth coord.".format(plane_ax_char.upper()))
 
+    # --- Inject Generic Boundary Constraints Partitions ---
+    boundary_features = params.get('boundary_features',[])
+    if fe_element_shape != 'tet':
+        for bf in boundary_features:
+            b_type = bf.get('type', '')
+            boun_name = bf['boundary'].lower()
+            if b_type == 'point':
+                c = bf['coords']
+                for i, ax_char in enumerate(['x', 'y', 'z']):
+                    if ax_char not in boun_name:
+                        physical_partition_coords[ax_char].append(c[i])
+            elif b_type == 'line':
+                ax_perp = bf['perpendicular_to'].lower()
+                if ax_perp in ['x', 'y', 'z']:
+                    physical_partition_coords[ax_perp].append(bf['coord'])
+            elif b_type == 'strip':
+                ax_par = bf['parallel_to'].lower()
+                boun_name = bf['boundary'].lower()
+                ax_perp = next(ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name)
+                physical_partition_coords[ax_perp].append(bf['bounds'][0])
+                physical_partition_coords[ax_perp].append(bf['bounds'][1])
+            elif b_type == 'patch':
+                c_coords = bf['center']
+                ax_dict = {'x': 0, 'y': 1, 'z': 2}
+                
+                if 'size' in bf:
+                    s = bf['size']
+                    for ax_char, ax_idx in ax_dict.items():
+                        if ax_char not in boun_name and ax_idx < len(s) and s[ax_idx] > 0:
+                            physical_partition_coords[ax_char].append(c_coords[ax_idx] - s[ax_idx]/2.0)
+                            physical_partition_coords[ax_char].append(c_coords[ax_idx] + s[ax_idx]/2.0)
+                else:
+                    for ax in ['x', 'y', 'z']:
+                        width_key = 'width_' + ax
+                        if width_key in bf:
+                            w = bf[width_key]
+                            c_val = c_coords[ax_dict[ax]]
+                            physical_partition_coords[ax].append(c_val - w/2.0)
+                            physical_partition_coords[ax].append(c_val + w/2.0)
+
     for axis in ['x', 'y', 'z']:
         coords_list = physical_partition_coords[axis]
         coords_list.sort()
@@ -1348,6 +1388,182 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
                 print("  WARNING: No faces for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
 
 
+def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds, boun_set_bounds, tol_boun):
+    print("\nCreating Custom Boundary Feature Sets...")
+    is_2d = fe_dimensionality == '2d'
+    axes_chars = ['x', 'y', 'z']
+    
+    for bf in boundary_features:
+        set_name = bf['name']
+        if sys.version_info[0] < 3: set_name = set_name.encode('utf-8')
+        b_type = bf['type']
+        
+        boun_name_key = bf['boundary']
+        if sys.version_info[0] < 3: boun_name_key = boun_name_key.encode('utf-8')
+        
+        # Must be a subset of an existing BOUN_* set
+        if boun_name_key not in part_obj.sets:
+            print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
+            continue
+
+        # Partition boundary geometry for tet mode (face-local, no bulk slicing)
+        if fe_element_shape == 'tet':
+            coords_to_partition = {'x': [], 'y': [], 'z': []}
+            if b_type == 'point':
+                c = bf['coords']
+                for i, ax_char in enumerate(axes_chars):
+                    if ax_char not in boun_name_key and c[i] is not None:
+                        coords_to_partition[ax_char].append(c[i])
+            elif b_type == 'line':
+                ax_idx = axes_chars.index(bf['perpendicular_to'].lower())
+                coords_to_partition[axes_chars[ax_idx]].append(bf['coord'])
+            elif b_type == 'strip':
+                ax_par = bf['parallel_to'].lower()
+                boun_ax = next(ax for ax in axes_chars if ax in boun_name_key)
+                ax_perp = next(ax for ax in axes_chars if ax != ax_par and ax != boun_ax)
+                coords_to_partition[ax_perp].extend(bf['bounds'])
+            elif b_type == 'patch':
+                c = bf['center']
+                if 'size' in bf:
+                    s = bf['size']
+                    for ax_idx, ax_char in enumerate(axes_chars):
+                        if ax_char not in boun_name_key and ax_idx < len(s) and s[ax_idx] > 0:
+                            coords_to_partition[ax_char].extend([c[ax_idx] - s[ax_idx]/2.0, c[ax_idx] + s[ax_idx]/2.0])
+                else:
+                    for ax_char in axes_chars:
+                        if 'width_' + ax_char in bf:
+                            w = bf['width_' + ax_char]
+                            ax_idx = axes_chars.index(ax_char)
+                            coords_to_partition[ax_char].extend([c[ax_idx] - w/2.0, c[ax_idx] + w/2.0])
+
+            if is_2d and dropped_axis is not None:
+                # 2D: partition edges without partitioning the face, using Datum Planes
+                boun_normal_ax = next(ax for ax in axes_chars if ax in boun_name_key.lower())
+                boun_normal_idx_3d = axes_chars.index(boun_normal_ax)
+                
+                for axis in axes_chars:
+                    ax_idx_3d = axes_chars.index(axis)
+                    if ax_idx_3d == dropped_axis or ax_idx_3d == boun_normal_idx_3d: continue
+                    for coord in coords_to_partition[axis]:
+                        try:
+                            if ax_idx_3d == kept_axes[0]:
+                                d = part_obj.DatumPlaneByPrincipalPlane(principalPlane=part_module.YZPLANE, offset=coord)
+                            elif ax_idx_3d == kept_axes[1]:
+                                d = part_obj.DatumPlaneByPrincipalPlane(principalPlane=part_module.XZPLANE, offset=coord)
+                            
+                            part_obj.PartitionEdgeByDatumPlane(edges=part_obj.sets[boun_name_key].edges, datumPlane=part_obj.datums[d.id])
+                        except Exception as e:
+                            pass
+            else:
+                # 3D: partition faces by datum planes
+                for axis, principal_plane in [('x', part_module.YZPLANE), ('y', part_module.XZPLANE), ('z', part_module.XYPLANE)]:
+                    for coord in coords_to_partition[axis]:
+                        try:
+                            d = part_obj.DatumPlaneByPrincipalPlane(principalPlane=principal_plane, offset=coord)
+                            part_obj.PartitionFaceByDatumPlane(faces=part_obj.sets[boun_name_key].faces, datumPlane=part_obj.datums[d.id])
+                        except Exception as e:
+                            pass
+
+        parent_set = part_obj.sets[boun_name_key]
+
+        # Calculate bounding box bounds for extraction based on feature type
+        bb_min = [overall_part_bounds['x_min']-tol_boun, overall_part_bounds['y_min']-tol_boun, overall_part_bounds['z_min']-tol_boun]
+        bb_max = [overall_part_bounds['x_max']+tol_boun, overall_part_bounds['y_max']+tol_boun, overall_part_bounds['z_max']+tol_boun]
+        
+        # Restrict tangential axes based on feature type
+        if b_type == 'point':
+            c = bf['coords']
+            for i, ax_char in enumerate(axes_chars):
+                if ax_char not in boun_name_key:
+                    bb_min[i] = max(bb_min[i], c[i] - tol_boun)
+                    bb_max[i] = min(bb_max[i], c[i] + tol_boun)
+        elif b_type == 'line':
+            ax_idx = axes_chars.index(bf['perpendicular_to'].lower())
+            val = bf['coord']
+            bb_min[ax_idx] = max(bb_min[ax_idx], val - tol_boun)
+            bb_max[ax_idx] = min(bb_max[ax_idx], val + tol_boun)
+        elif b_type == 'strip':
+            ax_par = bf['parallel_to'].lower()
+            boun_ax = next(ax for ax in axes_chars if ax in boun_name_key.lower())
+            ax_perp = next(ax for ax in axes_chars if ax != ax_par and ax != boun_ax)
+            ax_idx = axes_chars.index(ax_perp)
+            bb_min[ax_idx] = max(bb_min[ax_idx], bf['bounds'][0] - tol_boun)
+            bb_max[ax_idx] = min(bb_max[ax_idx], bf['bounds'][1] + tol_boun)
+        elif b_type == 'patch':
+            c = bf['center']
+            if 'size' in bf:
+                s = bf['size']
+                for ax_idx, ax_char in enumerate(axes_chars):
+                    if ax_char not in boun_name_key and ax_idx < len(s) and s[ax_idx] > 0:
+                        bb_min[ax_idx] = max(bb_min[ax_idx], c[ax_idx] - s[ax_idx]/2.0 - tol_boun)
+                        bb_max[ax_idx] = min(bb_max[ax_idx], c[ax_idx] + s[ax_idx]/2.0 + tol_boun)
+            else:
+                for ax in axes_chars:
+                    if 'width_' + ax in bf:
+                        w = bf['width_' + ax]
+                        ax_idx = axes_chars.index(ax)
+                        bb_min[ax_idx] = max(bb_min[ax_idx], c[ax_idx] - w/2.0 - tol_boun)
+                        bb_max[ax_idx] = min(bb_max[ax_idx], c[ax_idx] + w/2.0 + tol_boun)
+
+        # In 2D, remap bounding box from 3D indices to Abaqus 2D coordinate system
+        # Abaqus 2D: X = 3D kept_axes[0], Y = 3D kept_axes[1], Z = 0
+        if is_2d and dropped_axis is not None:
+            bb_min = [bb_min[kept_axes[0]], bb_min[kept_axes[1]], -tol_boun]
+            bb_max = [bb_max[kept_axes[0]], bb_max[kept_axes[1]], tol_boun]
+
+        # Pre-calculate valid indices from the parent set
+        valid_indices = set()
+        target_is_face = b_type in ['strip', 'patch'] and not is_2d
+        target_is_edge = (b_type == 'line' and not is_2d) or (b_type in ['strip', 'patch'] and is_2d)
+        target_is_vertex = b_type == 'point' or (b_type == 'line' and is_2d)
+        
+        if is_2d:
+            # In 2D, parent items are edges
+            for p_item in parent_set.edges:
+                if target_is_edge:
+                    valid_indices.add(p_item.index)
+                elif target_is_vertex:
+                    for vert_idx in p_item.getVertices(): valid_indices.add(vert_idx)
+        else:
+            # In 3D, parent items are faces
+            for p_item in parent_set.faces:
+                if target_is_face:
+                    valid_indices.add(p_item.index)
+                elif target_is_edge:
+                    for edge_idx in p_item.getEdges(): valid_indices.add(edge_idx)
+                elif target_is_vertex:
+                    for vert_idx in p_item.getVertices(): valid_indices.add(vert_idx)
+
+        # Extract items
+        if target_is_face: target_entity = part_obj.faces
+        elif target_is_edge: target_entity = part_obj.edges
+        else: target_entity = part_obj.vertices
+
+        candidates = target_entity.getByBoundingBox(
+            xMin=bb_min[0], yMin=bb_min[1], zMin=bb_min[2],
+            xMax=bb_max[0], yMax=bb_max[1], zMax=bb_max[2]
+        )
+        
+        final_items = []
+        if candidates:
+            for cand in candidates:
+                if cand.index in valid_indices:
+                    final_items.append(cand)
+
+        if set_name in part_obj.sets: del part_obj.sets[set_name]
+        
+        if final_items:
+            if target_is_face:
+                part_obj.Set(faces=part_module.FaceArray(faces=final_items), name=set_name)
+            elif target_is_edge:
+                part_obj.Set(edges=part_module.EdgeArray(edges=final_items), name=set_name)
+            else:
+                part_obj.Set(vertices=part_module.VertexArray(vertices=final_items), name=set_name)
+            print("  Created Custom Set '{}' ({} items) from parent '{}'".format(set_name, len(final_items), boun_name_key))
+        else:
+            print("  WARNING: No valid entities found for custom set '{}' within parent '{}'.".format(set_name, boun_name_key))
+
+
 def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset_flag, mesh_md_region_flag, mesh_cutout_region_flag,
                                       coarsening_factor, md_iface_bounds, bridge_thick, tol_geom, lammps_box):
     print("\nAssigning mesh controls and generating mesh for '{}'...".format(part_obj.name))
@@ -1697,6 +1913,8 @@ def run_meshing_process():
         if myPart:
             create_part_geometry_sets(myPart, md_interface_bounds, physical_partition_coords, tol, bridge_cellset, lammps_box_orig, overall_part_bounds, cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth, have_padding, boun_set_bounds)
             create_part_outer_boundary_sets(myPart, overall_part_bounds, boun_set_bounds, tol)
+            if params.get('boundary_features'):
+                create_custom_boundary_sets(myPart, params['boundary_features'], overall_part_bounds, boun_set_bounds, tol)
 
             if bridge_cellset:
                 create_bd_geometry_set(myPart, lammps_box_orig, tol)

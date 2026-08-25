@@ -420,6 +420,8 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
         for i in active_dirs:
             d = dir_labels[i]
             lines.append("print \"  {D}-Direction: ${{count_inc_{d}}} atoms moved to lo, ${{count_dec_{d}}} atoms moved to hi\"".format(D=d.upper(), d=d))
+        lines.append("")
+        lines.append("")
 
 
     harmonic_fixes_pre = []
@@ -828,8 +830,11 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
             
             # 2. Copy potential file if needed
             potential_file = params.get('lammps_potential_file')
-            if potential_file and os.path.exists(potential_file):
-                shutil.copy2(potential_file, os.path.join(cluster_dir, os.path.basename(potential_file)))
+            if potential_file:
+                if os.path.exists(potential_file):
+                    shutil.copy2(potential_file, os.path.join(cluster_dir, os.path.basename(potential_file)))
+                else:
+                    print("WARNING: Potential file '{}' not found on disk. It was not copied to cluster directory.".format(potential_file))
 
             # 3. Write input script (Unix line endings)
             script_filename = os.path.basename(output_file_base) + "_preprocess.in"

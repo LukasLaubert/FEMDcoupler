@@ -2,16 +2,18 @@
 
 FEMDcoupler is a pre-processing toolkit for generating coupled Finite Element (FE) and Molecular Dynamics (MD) models. It creates simulation-ready systems by integrating an MD core with a surrounding FE domain, supporting features like pre-cracks and periodic boundaries.
 
-The workflow is orchestrated through a series of Python scripts that use Abaqus for FE mesh generation and perform data manipulation on LAMMPS data files.
+The workflow is orchestrated through a series of Python scripts that use Gmsh or Abaqus for FE mesh generation and perform data manipulation on LAMMPS data files.
 
 ## Features
 
-- **FE & MD Model Generation**: Prepares models with a central MD region integrated into a surrounding FE continuum based on a single LAMMPS data file. Supports both rectangular and cylindrical FE domains as well as 3D and true 2D FE meshes.
-- **Meshing**: Generates a 3D hexahedral or 2D quadrilateral-dominated mesh via Gmsh or Abaqus. In 2D mode, a planar mesh is generated along the two active axes and translated into the native 3D spatial orientation. The mesh density is configurable and adapts to the geometry specified and given by the LAMMPS data file.
+- **FE & MD Model Generation**: Integrates a central MD region into a surrounding FE continuum based on a single LAMMPS data file, automatically conforming the FE geometry to the MD box coordinates. Supports both rectangular and cylindrical FE domains.
+- **Dimensionality (2D & 3D)**: Generates 3D or true 2D planar FE domains wrapping around the central MD box. In 2D, the mesh is generated along the active axes and automatically aligned in 3D space.
+- **Meshing**: Generates structured (hexahedral/quadrilateral) or unstructured (tetrahedral/triangular) meshes via Gmsh or Abaqus. Mesh density is fully configurable and supports adaptive coarsening towards boundaries.
 - **Fracture Mechanics**: Optionally introduces pre-cracks into the model.
     - **Notches**: Create notches starting from the outer surface/edge with configurable width, depth, and orientation.
     - **Cutouts**: Insert internal voids or channels (elliptical or cuboid) through the entire model.
-- **Periodic Boundary Support**: Post-processes the Abaqus-generated mesh to ensure node-for-node periodicity, which allows for applying periodic Dirichlet boundary conditions.
+- **Periodic Boundary Support**: Post-processes the generated mesh to ensure node-for-node alignment for hex/quad meshes, allowing node-based affine constraints to establish mesh periodicity.
+- **Custom Boundary Sets**: Allows defining arbitrary point, line, strip, and patch sets on boundary surfaces.
 - **FE-MD Interface Handling**:
     - **Anchor Atoms**: Probabilistically places anchor atoms in the bridging region between the FE and MD domains to facilitate coupling.
     - **Interaction Management**: Can automatically remove interactions at the boundary of the bridging region to avoid interactions between particles at non-periodic boundaries.
@@ -55,11 +57,13 @@ The primary workflow is managed by the main run scripts, which execute a sequenc
 All model parameters are defined within the `ParamConfig` class in the **`FEMDcoupler_params.py`** file. Before running the workflow, modify this file to define your desired model.
 
 Key configurable aspects include:
-- FE domain geometry (rectangular or circular).
-- Meshing and cell set parameters, as well as bridging region thickness.
+- FE domain geometry (rectangular or circular, 3D or 2D) and bridging region thickness.
+- Mesh parameters (element shape, sizing, and coarsening).
+- Custom boundary sets (e.g., using `boundary_sets.json`).
 - Cut and notch parameters for fracture studies.
 - Anchor atom placement probability.
 - Input and output file paths.
+- LAMMPS preprocessing (minimization and/or equilibration).
 
 Refer to the comments in `FEMDcoupler_params.py` for a detailed explanation of each parameter.
 
@@ -84,14 +88,12 @@ Running these scripts will initiate the central `FEMDcoupler_run.py` orchestrato
 
 - **Abaqus GUI Interaction**:
     - When the FE meshing process is executed, its behavior depends on the `mesher` parameter in `FEMDcoupler_params.py`. When using the default Gmsh backend (`mesher = "gmsh"`), an OpenCASCADE/Gmsh backend will generate the mesh and no Abaqus license is required. If set to `"abaqus_gui"`, it will launch the Abaqus/CAE GUI, allowing to make custom changes to the model.
-    - **Note for Linux Users**: In some Linux environments, the script might not execute automatically once the Abaqus GUI opens. If the model is not generated automatically, inside Abaqus go to `File > Run Script...` and select `create_part_mesh.py` manually. To avoid this and graphics driver issues, it is highly recommended to use the **Headless Mode** (see below) or Gmsh instead.
+    - **Note for Linux Users**: In some Linux environments, the script might not execute automatically once the Abaqus GUI opens. If the model is not generated automatically, inside Abaqus go to `File > Run Script...` and select `create_part_mesh_abaqus.py` manually. To avoid this and graphics driver issues, it is highly recommended to use the **Headless Mode** (see below) or Gmsh instead.
     - To ensure your changes are recognized by subsequently executed scripts, you must save the model by overwriting the already generated `.inp` file. To do so, expand `Jobs` in the `Analysis` section on the Model Worktree (click `+` left of it) > right click the only existing job listed there > `Write Input` > `OK` > `Yes`.
     - If no changes are made, saving is not required, as the script handles file generation automatically. Abaqus may be closed without saving.
 
 - **Subsequent overwriting of .inp file and using periodic Dirichlet boundary conditions**:
     - If you overwrite the generated `.inp` file with Abaqus Job writing *after* the automated workflow has finished, it is recommended to manually rerun `create_periodicity_mesh.py`. This ensures that minor mesh irregularities introduced by the Abaqus mesher by saving/overwriting the .inp file are corrected. This is only relevant if you aim to use periodic Dirichlet boundary conditions in your following simulation.
-
-- **Abaqus Version Incompatibilities**: `create_part_mesh.py` is written in Python 2.7, which is only compatible with Abaqus/CAE. For running it in Abaqus CAE 2024 or newer, please refer to this guide: https://tecnodigitalschool.com/upgrade-from-python2-to-python3-abaqus-2024/
 
 - **Common Linux Issues**:
     - **X2Go Rendering Issues**: If running Abaqus/CAE via a remote desktop solution like X2Go, you may encounter rendering problems. To resolve this, add the ` -mesa` flag after `abaqus cae` in the `FEMDcoupler_run.sh` for starting Abaqus.
@@ -109,11 +111,15 @@ The `FEMDcoupler` toolkit follows this sequence to build the final model:
     ```bash
     python create_anchors_cut_notch.py <config_filename>.json
     ```
-3.  **`create_part_mesh.py`**: Launches Abaqus/CAE to build the FE part, partition it, generate the mesh, assign sets, and write an initial `.inp` file.
+3.  **`create_part_mesh_abaqus.py` / `create_part_mesh_gmsh.py`**: Builds the FE part, partitions it, generates the mesh, assigns sets, and writes the `.inp` file.
     ```powershell
-    abaqus cae noGUI=create_part_mesh.py -- <config_filename>.json
+    # For Abaqus backend (headless mode)
+    abaqus cae noGUI=create_part_mesh_abaqus.py -- <config_filename>.json
+    
+    # For Gmsh backend
+    python create_part_mesh_gmsh.py <config_filename>.json
     ```
-    *(Note: Use `script=...` instead of `noGUI=...` to open the GUI).*
+    *(Note: For Abaqus GUI mode, use `script=create_part_mesh_abaqus.py` instead of `noGUI=...`).*
 4.  **`create_periodicity_mesh.py`**: Post-processes the `.inp` file: adjusts node coordinates to ensure node-for-node matching at the boundary for applying periodic constraints.
     ```bash
     python create_periodicity_mesh.py <config_filename>.json

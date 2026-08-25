@@ -166,6 +166,15 @@ def generate_json_configs():
         sys.stderr.write("Error: Number of matched lammps_files ({}) does not match number of output_files ({}).\n".format(len(lammps_list), len(out_list)))
         sys.exit(1)
         
+    # Pre-load boundary features outside the loop to prevent redundant disk I/O
+    b_file = getattr(Config, 'boundary_sets_file', None)
+    global_boundary_features = []
+    if b_file and os.path.exists(b_file):
+        try:
+            with open(b_file, 'r') as f: global_boundary_features = json.load(f)
+        except Exception as e:
+            sys.stderr.write(f"WARNING: Failed to read {b_file}: {e}\n")
+
     json_files = []
     for i in range(len(lammps_list)):
         params_dict = {
@@ -179,6 +188,9 @@ def generate_json_configs():
         
         params_dict['lammps_file'] = abs_lammps
         params_dict['output_file'] = abs_output
+
+        # Inject the pre-loaded boundary features into the worker payload
+        params_dict['boundary_features'] = global_boundary_features
         
         out_dir = os.path.dirname(abs_output)
         if out_dir and not os.path.exists(out_dir):
