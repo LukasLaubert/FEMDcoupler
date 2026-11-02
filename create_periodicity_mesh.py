@@ -61,13 +61,13 @@ def parse_parameters():
         sys.exit(1)
     
     # Support 'False' as a marker for the dropped axis in 2D rectangular meshes
-    falses = [i for i, v in enumerate(params.get('domain_min_coords', [])) if v is False] + \
-             [i for i, v in enumerate(params.get('domain_max_coords', [])) if v is False]
+    falses = [i for i, v in enumerate(params.get('fe_min_coords', [])) if v is False] + \
+             [i for i, v in enumerate(params.get('fe_max_coords', [])) if v is False]
     params['falses_in_coords'] = list(set(falses))
     
     # Treat False as None for all other logic (periodicity, unbounded bounds, etc.)
-    if 'domain_min_coords' in params: params['domain_min_coords'] = [None if v is False else v for v in params['domain_min_coords']]
-    if 'domain_max_coords' in params: params['domain_max_coords'] = [None if v is False else v for v in params['domain_max_coords']]
+    if 'fe_min_coords' in params: params['fe_min_coords'] = [None if v is False else v for v in params['fe_min_coords']]
+    if 'fe_max_coords' in params: params['fe_max_coords'] = [None if v is False else v for v in params['fe_max_coords']]
 
     return params
 
@@ -201,7 +201,7 @@ def pre_correct_boun_nodes(nodes_dict, nsets, params):
                 dropped_axis = falses[0]
             else:
                 for i in range(3):
-                    if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                    if params['fe_min_coords'][i] is None or params['fe_max_coords'][i] is None:
                         dropped_axis = i
                         break
         kept_axes = [0, 1, 2]
@@ -254,7 +254,7 @@ def get_processing_directions(params):
                 dropped_axis = falses[0]
             else:
                 for i in range(3):
-                    if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                    if params['fe_min_coords'][i] is None or params['fe_max_coords'][i] is None:
                         dropped_axis = i
                         break
         kept_axes = [0, 1, 2]
@@ -267,7 +267,7 @@ def get_processing_directions(params):
             pass
         else:
             for i in kept_axes:
-                if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                if params['fe_min_coords'][i] is None or params['fe_max_coords'][i] is None:
                     mapped_idx = kept_axes.index(i) # 0 for X, 1 for Y
                     directions.append(mapped_idx + 1)
         return directions
@@ -278,8 +278,8 @@ def get_processing_directions(params):
     else:
         directions = []
         for i in range(3):
-            if (params['domain_min_coords'][i] is None or 
-                params['domain_max_coords'][i] is None):
+            if (params['fe_min_coords'][i] is None or 
+                params['fe_max_coords'][i] is None):
                 directions.append(i + 1)  # 1-indexed
         return directions
 

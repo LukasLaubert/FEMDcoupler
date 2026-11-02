@@ -23,7 +23,7 @@ The workflow is orchestrated through a series of Python scripts that use Gmsh or
 - **MD System Minimization & Equilibration**: Optionally performs energy minimization and/or time integration (equilibration) of the MD system (using LAMMPS) after boundary preparation and before anchor atom and notch/cut insertion. 
     - **Boundary & Pressure Control**: Includes optional box extensions and force-based per-atom pressure compensation for bridge-region atoms to mimic bulk surroundings.
     - **Local & Cluster Execution**: Native support for automatic local runs and semi-automatic SLURM cluster execution.
-- **Configuration**: A centralized Python configuration file (`FEMDcoupler_params.py`) allows for customization of the model, from geometry and mesh size to pre-crack parameters. This script generates a JSON configuration file used by the subsequent pipeline.
+- **Configuration**: A centralized Python configuration file (`FEMDcoupler_params.py`, or any `.py` parameter file as command-line argument) allows for customization of the model, from geometry and mesh size to pre-crack parameters. This script generates a JSON configuration file used by the subsequent pipeline.
 
 ## Software Requirements
 
@@ -71,14 +71,14 @@ Refer to the comments in `FEMDcoupler_params.py` for a detailed explanation of e
 
 - **On Windows**:
   ```batch
-  .\FEMDcoupler_run.bat [optional: path/to/config.json] [optional: wildcard *.json]
+  .\FEMDcoupler_run.bat [optional: parameter_file.py or config.json]
   ```
 - **On Linux/macOS**:
   ```bash
-  ./FEMDcoupler_run.sh [optional: path/to/config.json] [optional: wildcard *.json]
+  ./FEMDcoupler_run.sh [optional: parameter_file.py or config.json]
   ```
 
-Running these scripts will initiate the central `FEMDcoupler_run.py` orchestrator. If run without arguments, it evaluates `FEMDcoupler_params.py` to generate the configurations and processes them. If a specific `.json` file is provided as an argument, it will bypass `FEMDcoupler_params.py` and exclusively use that configuration file. Additionally, multiple `.json` files (or wildcards) can be provided as arguments to activate parallel execution, processing all specified files simultaneously across dedicated execution consoles.
+Running these scripts will initiate the central `FEMDcoupler_run.py` orchestrator. If run without arguments, it evaluates `FEMDcoupler_params.py` to generate the configurations and processes them. Alternatively, an alternative parameter file (such as `FEMDcoupler_params_dgeba.py`) can be passed as an argument. If a specific `.json` file is provided as an argument, it will bypass `FEMDcoupler_params.py` and exclusively use that configuration file. Additionally, multiple .json files (or shell wildcards like *.json) can be provided to generate multiple coupled FE-MD systems in parallel, each in its own pair of console windows.
 
 ### Tips & Error Handling
 

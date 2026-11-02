@@ -17,8 +17,8 @@ class ParamConfig:
     # --- FE GEOMETRY PARAMETERS ---
     fe_dimensionality = "2d"       # "3d" (default) or "2d"; in 2D mode, the axis with None/False bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
     # (a) Rectangular FE systam: set 'circular_burrito_radius = None' below to use
-    domain_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
-    domain_max_coords = [115, 460, None]  # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
+    fe_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
+    fe_max_coords = [115, 460, None]  # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
     # (b) Circular FE system
     circular_burrito_radius = None  # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
     pbc_direction = 2  # direction of periodic boundary conditions; 1: x, 2: y, 3: z
@@ -50,7 +50,7 @@ class ParamConfig:
     anchor_eligible_types = [1, 2]  # List of atom types allowed to receive anchors, format: [1,3,6,13]; if None, all atoms in BD are eligible
     anchor_symmetric_correction = True  # if true, adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors
     ANCHOR_ATOM_MASS_VAL = 1.0e-50      # mass of the anchor atoms (must be non-zero)
-    truncate_chains = True              # if True, truncates border chains in directions of specified domain_min_coords and/or domain_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
+    truncate_chains = True              # if True, truncates border chains in directions of specified fe_min_coords and/or fe_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
     remove_molecules_threshold = None   # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
     remove_bridge_interactions = False  # if True, removes all bonded, angle, dihedral, and improper interactions between atoms within bridging region if ALL involved atoms are inside brdige (excludes anchor bonds)
 

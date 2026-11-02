@@ -20,8 +20,10 @@ if not config_filename.endswith('.json'):
 with open(config_filename, 'r') as f:
     params = json.load(f)
 
-domain_min_coords = [None if v is False else v for v in params['domain_min_coords']]
-domain_max_coords = [None if v is False else v for v in params['domain_max_coords']]
+fe_min_raw = params.get('fe_min_coords', params.get('domain_min_coords', [None, None, None]))
+fe_max_raw = params.get('fe_max_coords', params.get('domain_max_coords', [None, None, None]))
+fe_min_coords = [None if v is False else v for v in fe_min_raw]
+fe_max_coords = [None if v is False else v for v in fe_max_raw]
 circular_burrito_radius = params.get('circular_burrito_radius')
 pbc_direction = params.get('pbc_direction')
 bridge_thickness = params['bridge_thickness']
@@ -558,13 +560,13 @@ def _filter_and_resequence_velocities(velocities_list, atom_ids_to_delete_set, o
 # ==============================================================================
 # Bond Cutting Logic
 # ==============================================================================
-def _cut_long_bonds_in_non_periodic_dims(parsed_data, domain_min_coords_in, domain_max_coords_in):
+def _cut_long_bonds_in_non_periodic_dims(parsed_data, fe_min_coords_in, fe_max_coords_in):
     atom_id_to_obj_map = {atom['id']: atom for atom in parsed_data['atoms']}
     
     non_periodic_dims_for_cutting = []
-    if domain_min_coords_in[0] is not None or domain_max_coords_in[0] is not None: non_periodic_dims_for_cutting.append(0)
-    if domain_min_coords_in[1] is not None or domain_max_coords_in[1] is not None: non_periodic_dims_for_cutting.append(1)
-    if domain_min_coords_in[2] is not None or domain_max_coords_in[2] is not None: non_periodic_dims_for_cutting.append(2)
+    if fe_min_coords_in[0] is not None or fe_max_coords_in[0] is not None: non_periodic_dims_for_cutting.append(0)
+    if fe_min_coords_in[1] is not None or fe_max_coords_in[1] is not None: non_periodic_dims_for_cutting.append(1)
+    if fe_min_coords_in[2] is not None or fe_max_coords_in[2] is not None: non_periodic_dims_for_cutting.append(2)
 
     if not non_periodic_dims_for_cutting: return
 
@@ -879,7 +881,7 @@ def _calculate_region_volumes(box_dims, bridge_thick, active_sides_map):
 # Main data modification logic
 # ==============================================================================
 def run_anchor_cut_process():
-    global domain_min_coords, domain_max_coords # Allow modification of globals
+    global fe_min_coords, fe_max_coords # Allow modification of globals
     script_dir = os.getcwd()
     
     # Early LAMMPS validation
@@ -910,8 +912,8 @@ def run_anchor_cut_process():
             # Update the global coordinate lists (mutable lists)
             # Index map: x=0, y=1, z=2
             pbc_idx = pbc_direction - 1
-            domain_min_coords[pbc_idx] = None
-            domain_max_coords[pbc_idx] = None
+            fe_min_coords[pbc_idx] = None
+            fe_max_coords[pbc_idx] = None
             
             for axis in non_pbc_axes:
                 ax_idx = {'x':0, 'y':1, 'z':2}[axis]
@@ -919,18 +921,18 @@ def run_anchor_cut_process():
                 l_max = parsed_data['box_dims'][axis][1]
                 center = (l_min + l_max) / 2.0
                 
-                domain_min_coords[ax_idx] = center - circular_burrito_radius
-                domain_max_coords[ax_idx] = center + circular_burrito_radius
+                fe_min_coords[ax_idx] = center - circular_burrito_radius
+                fe_max_coords[ax_idx] = center + circular_burrito_radius
                 
-            print("  Updated domain_min_coords: {}".format(domain_min_coords))
-            print("  Updated domain_max_coords: {}".format(domain_max_coords))
+            print("  Updated fe_min_coords: {}".format(fe_min_coords))
+            print("  Updated fe_max_coords: {}".format(fe_max_coords))
 
         print("Initial atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
             len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
             len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
         ))
 
-        overall_md_bounds = _calculate_overall_md_bounds(parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)
+        overall_md_bounds = _calculate_overall_md_bounds(parsed_data['box_dims'], fe_min_coords, fe_max_coords, tol)
 
         interaction_specs = [
             {'key': 'bonds', 'atom_indices': [2, 3]},
@@ -970,13 +972,13 @@ def run_anchor_cut_process():
 
         if truncate_chains:
             print("truncate_chains is True. Proceeding with interaction cutting across non-periodic boundaries.")
-            _cut_long_bonds_in_non_periodic_dims(parsed_data, domain_min_coords, domain_max_coords)
+            _cut_long_bonds_in_non_periodic_dims(parsed_data, fe_min_coords, fe_max_coords)
         else:
             print("truncate_chains is False. Skipping interaction cutting.")
 
         if remove_bridge_interactions:
             print("remove_bridge_interactions is True. Removing interactions within bridge region.")
-            bridge_regions_def = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, bridge_thickness, tol)
+            bridge_regions_def = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
             
             bridge_atom_ids = set()
             for atom in parsed_data['atoms']:
@@ -1013,7 +1015,7 @@ def run_anchor_cut_process():
             atom_id_map = {a['id']: a for a in parsed_data['atoms']}
             bridge_regions_cleanup = []
             if remove_bridge_interactions:
-                bridge_regions_cleanup = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, bridge_thickness, tol)
+                bridge_regions_cleanup = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
 
             # 1. Build Adjacency Graph from currently surviving bonds
             adj = {atom['id']: set() for atom in parsed_data['atoms']}
@@ -1138,8 +1140,8 @@ def run_anchor_cut_process():
                 'lammps_export_fixed_boundary': lammps_export_fixed_boundary,
                 'lammps_neutralize_dipole': lammps_neutralize_dipole,
                 'lammps_kill_stray_distance': lammps_kill_stray_distance,
-                'domain_min_coords': domain_min_coords,
-                'domain_max_coords': domain_max_coords,
+                'fe_min_coords': fe_min_coords,
+                'fe_max_coords': fe_max_coords,
                 'bridge_thickness': bridge_thickness,
                 'lammps_cluster_srun_cmd': params.get('lammps_cluster_srun_cmd', 'srun'),
                 'lammps_cluster_lammps_cmd': params.get('lammps_cluster_lammps_cmd', 'lmp'),
@@ -1162,7 +1164,7 @@ def run_anchor_cut_process():
             parsed_data['header_counts']['atoms'] = processed_parsed['header_counts'].get('atoms', len(parsed_data['atoms']))
 
             overall_md_bounds = _calculate_overall_md_bounds(
-                parsed_data['box_dims'], domain_min_coords, domain_max_coords, tol)
+                parsed_data['box_dims'], fe_min_coords, fe_max_coords, tol)
 
             print("Box dimensions and atom coordinates updated from: {}".format(os.path.basename(processed_path)))
             print("-"*50 + "\n")
@@ -1205,7 +1207,7 @@ def run_anchor_cut_process():
                 atom_id_map_2 = {a['id']: a for a in parsed_data['atoms']}
                 bridge_regions_cleanup_2 = []
                 if remove_bridge_interactions:
-                    bridge_regions_cleanup_2 = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, bridge_thickness, tol)
+                    bridge_regions_cleanup_2 = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
 
                 adj_2 = {atom['id']: set() for atom in parsed_data['atoms']}
                 if 'bonds' in parsed_data:
@@ -1258,7 +1260,7 @@ def run_anchor_cut_process():
 
         if dpd_thickness is not None and dpd_thickness > 0:
             print("dpd_thickness is active. Re-typing atoms in boundary regions.")
-            dpd_regions = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, dpd_thickness, tol)
+            dpd_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, dpd_thickness, tol)
             
             atoms_in_dpd_region = []
             original_types_in_dpd = set()
@@ -1336,7 +1338,7 @@ def run_anchor_cut_process():
                             new_parts[new_style_info['first_extra_col_idx'] + i] = old_parts[original_style_info['first_extra_col_idx'] + i]
                     atom['original_parts'] = new_parts
 
-        anchor_regions = _determine_anchor_regions(parsed_data['box_dims'], domain_min_coords, domain_max_coords, bridge_thickness, tol)
+        anchor_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
         new_anchor_atom_objects_for_struct = []
         new_anchor_bonds_data_temp = [] 
 
@@ -1365,8 +1367,8 @@ def run_anchor_cut_process():
         active_sides_map = {}
         for i in range(3):
             active_sides_map[i] = {
-                'min': domain_min_coords[i] is not None,
-                'max': domain_max_coords[i] is not None
+                'min': fe_min_coords[i] is not None,
+                'max': fe_max_coords[i] is not None
             }
             
         for sx in [-1, 0, 1]:
@@ -1439,8 +1441,8 @@ def run_anchor_cut_process():
                 new_anchor_atom_objects_for_struct,
                 parsed_data['box_dims'],
                 bridge_thickness,
-                domain_min_coords, 
-                domain_max_coords,
+                fe_min_coords, 
+                fe_max_coords,
                 tol
             )
             

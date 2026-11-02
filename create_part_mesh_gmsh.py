@@ -83,21 +83,21 @@ fe_element_shape = str(params.get('fe_element_shape', 'hex')).lower()
 if fe_element_shape == 'tri': fe_element_shape = 'tet'
 if fe_element_shape == 'quad': fe_element_shape = 'hex'
 
-falses = [i for i, v in enumerate(params['domain_min_coords']) if v is False] + [i for i, v in enumerate(params['domain_max_coords']) if v is False]
+falses = [i for i, v in enumerate(params['fe_min_coords']) if v is False] + [i for i, v in enumerate(params['fe_max_coords']) if v is False]
 falses = list(set(falses))
 
-u_min = [None if v is False else v for v in params['domain_min_coords']]
-u_max = [None if v is False else v for v in params['domain_max_coords']]
+u_min = [None if v is False else v for v in params['fe_min_coords']]
+u_max = [None if v is False else v for v in params['fe_max_coords']]
 
 if is_2d and not params.get('circular_burrito_radius'):
     if len(falses) == 1:
         dropped_axis_candidate = falses[0]
     elif len(falses) > 1:
-        raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in domain_min_coords/domain_max_coords. Found False at indices: {}".format(falses))
+        raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in fe_min_coords/fe_max_coords. Found False at indices: {}".format(falses))
     else:
         nones = [i for i, v in enumerate(u_min) if v is None]
         if len(nones) != 1:
-            raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None or False. Found Nones: {}".format(nones))
+            raise ValueError("For 2D rectangular meshes, exactly ONE fe_min_coords axis must be None or False. Found Nones: {}".format(nones))
         dropped_axis_candidate = nones[0]
 
 axes =['x', 'y', 'z']

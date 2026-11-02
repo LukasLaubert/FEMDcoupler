@@ -143,8 +143,8 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     extension          = float(ext_raw) if ext_raw is not None else None
     retain_boun        = bool(params.get('lammps_export_fixed_boundary'))
     neutralize_dipole  = bool(params.get('lammps_neutralize_dipole', False))
-    domain_min         = params['domain_min_coords']
-    domain_max         = params['domain_max_coords']
+    domain_min         = params['fe_min_coords']
+    domain_max         = params['fe_max_coords']
     
     # Optional parameters with default fallbacks and explicit types
     potential_file     = params.get('lammps_potential_file')
@@ -194,8 +194,8 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     min_thermo_freq = max(10, min_max_iter // 10)
 
     # Determine boundary conditions: p for PBC, s initially to read safely, then m/s
-    domain_min = params['domain_min_coords']
-    domain_max = params['domain_max_coords']
+    domain_min = params['fe_min_coords']
+    domain_max = params['fe_max_coords']
     bc_load_safe = []
     bc_simulation = []
     for i in range(3):

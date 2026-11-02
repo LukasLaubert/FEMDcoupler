@@ -4,6 +4,8 @@ import glob
 import json
 import subprocess
 import time
+import shutil
+import importlib.util
 
 def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
@@ -131,10 +133,73 @@ def execute_fe_worker(json_file):
             pass
         sys.exit(1)
 
-def generate_json_configs():
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import FEMDcoupler_params
-    Config = FEMDcoupler_params.ParamConfig
+def find_linux_terminal():
+    """Detects available graphical terminal emulator on POSIX systems if a display is present."""
+    has_display = bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+    if not has_display:
+        return None
+    for term in ['x-terminal-emulator', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm', 'mate-terminal', 'alacritty', 'kitty']:
+        if shutil.which(term):
+            return term
+    return None
+
+def spawn_worker(title, script_args):
+    """
+    Spawns a worker command in a new terminal window or falls back to background process.
+    script_args is a list of strings: [sys.executable, script_name, ...]
+    """
+    if os.name == 'nt':
+        cmd = 'start "{}" {}'.format(title, ' '.join('"{}"'.format(a) for a in script_args))
+        subprocess.Popen(cmd, shell=True)
+    else:
+        term = find_linux_terminal()
+        if term == 'gnome-terminal':
+            cmd = [term, '--title', title, '--'] + script_args
+            subprocess.Popen(cmd)
+        elif term in ('konsole', 'alacritty'):
+            cmd = [term, '--title', title, '-e'] + script_args
+            subprocess.Popen(cmd)
+        elif term in ('xfce4-terminal', 'mate-terminal'):
+            cmd = [term, '--title={}'.format(title), '-e', ' '.join('"{}"'.format(a) for a in script_args)]
+            subprocess.Popen(cmd)
+        elif term in ('x-terminal-emulator', 'xterm'):
+            cmd = [term, '-T', title, '-e'] + script_args
+            subprocess.Popen(cmd)
+        elif term == 'kitty':
+            cmd = [term, '--title', title] + script_args
+            subprocess.Popen(cmd)
+        else:
+            # Fallback for headless environments, servers without X11/Wayland, or missing terminal emulator
+            subprocess.Popen(script_args)
+
+def load_param_config(params_path=None):
+    """Dynamically loads the ParamConfig class from the given filename or default FEMDcoupler_params.py."""
+    if not params_path:
+        params_path = "FEMDcoupler_params.py"
+    if not params_path.endswith('.py'):
+        params_path += '.py'
+        
+    abs_params = os.path.abspath(params_path)
+    if not os.path.exists(abs_params):
+        raise IOError("Parameter file not found: {}".format(abs_params))
+        
+    module_dir = os.path.dirname(abs_params)
+    module_name = os.path.splitext(os.path.basename(abs_params))[0]
+    if module_dir not in sys.path:
+        sys.path.insert(0, module_dir)
+        
+    spec = importlib.util.spec_from_file_location(module_name, abs_params)
+    if spec is None or spec.loader is None:
+        raise ImportError("Could not load module specification from {}".format(abs_params))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    
+    if not hasattr(mod, 'ParamConfig'):
+        raise AttributeError("Parameter file '{}' does not define class 'ParamConfig'.".format(abs_params))
+    return mod.ParamConfig
+
+def generate_json_configs(params_path=None):
+    Config = load_param_config(params_path)
     
     # 1. Expand lammps_files
     l_val = getattr(Config, 'lammps_file', None)
@@ -173,7 +238,7 @@ def generate_json_configs():
         try:
             with open(b_file, 'r') as f: global_boundary_features = json.load(f)
         except Exception as e:
-            sys.stderr.write(f"WARNING: Failed to read {b_file}: {e}\n")
+            sys.stderr.write("WARNING: Failed to read {}: {}\n".format(b_file, e))
 
     json_files = []
     for i in range(len(lammps_list)):
@@ -181,6 +246,12 @@ def generate_json_configs():
             key: value for key, value in vars(Config).items()
             if not key.startswith('__')
         }
+        
+        # Ensure fe_min_coords / fe_max_coords backwards compatibility
+        if 'fe_min_coords' not in params_dict and 'domain_min_coords' in params_dict:
+            params_dict['fe_min_coords'] = params_dict['domain_min_coords']
+        if 'fe_max_coords' not in params_dict and 'domain_max_coords' in params_dict:
+            params_dict['fe_max_coords'] = params_dict['domain_max_coords']
         
         # Resolve paths to absolute to ensure workers are directory-agnostic
         abs_lammps = os.path.abspath(lammps_list[i]).replace('\\', '/')
@@ -209,12 +280,37 @@ def main():
             execute_fe_worker(sys.argv[2])
             return
 
-    # 1. Load config and generate a JSON file for every input/output pair
-    try:
-        json_files = generate_json_configs()
-    except Exception as e:
-        sys.stderr.write("Error reading parameters: {}\n".format(e))
-        sys.exit(1)
+    # Check for direct .json configuration inputs
+    has_json_arg = any(a.endswith('.json') or '*.json' in a for a in sys.argv[1:])
+    json_files = []
+    
+    if has_json_arg:
+        for arg in sys.argv[1:]:
+            files = glob.glob(arg) if ('*' in arg or '?' in arg) else [arg]
+            for f in files:
+                if f.endswith('.json') and os.path.exists(f):
+                    if os.path.basename(f) == '.zenodo.json':
+                        continue
+                    try:
+                        with open(f, 'r') as jf:
+                            d = json.load(jf)
+                        if isinstance(d, dict) and 'output_file' in d:
+                            json_files.append(os.path.abspath(f))
+                    except Exception:
+                        pass
+        if not json_files:
+            sys.stderr.write("No valid JSON configuration files found matching arguments. Execution aborted.\n")
+            sys.exit(1)
+    else:
+        # Otherwise evaluate parameter file (specified or default)
+        params_arg = sys.argv[1] if len(sys.argv) > 1 else None
+        if params_arg:
+            print("Using parameter file: {}".format(params_arg))
+        try:
+            json_files = generate_json_configs(params_arg)
+        except Exception as e:
+            sys.stderr.write("Error reading parameters: {}\n".format(e))
+            sys.exit(1)
 
     json_files = sorted(list(set(json_files)))
     if not json_files:
@@ -223,25 +319,14 @@ def main():
         
     print("Found {} pair(s). Spawning {} consoles (1 FE and 1 MD per pair)...".format(len(json_files), len(json_files)*2))
     
+    if os.name != 'nt' and find_linux_terminal() is None:
+        print("[Runner] No graphical terminal emulator detected or running in headless mode. Spawning workers in background...")
+
     # 2. For each pair, spawn exactly one MD console and one FE console
     for jfile in json_files:
         base = os.path.basename(jfile)
-        
-        if os.name == 'nt':
-            # Windows: use start to independently open native processes
-            md_cmd = 'start "MD Processing ({})" "{}" create_anchors_cut_notch.py "{}"'.format(base, sys.executable, jfile)
-            subprocess.Popen(md_cmd, shell=True)
-            
-            fe_cmd = 'start "FE Processing ({})" "{}" FEMDcoupler_run.py --fe_worker "{}"'.format(base, sys.executable, jfile)
-            subprocess.Popen(fe_cmd, shell=True)
-            
-        else:
-            # Linux: use x-terminal-emulator
-            md_cmd = 'x-terminal-emulator -e "{}" create_anchors_cut_notch.py "{}" &'.format(sys.executable, jfile)
-            subprocess.Popen(md_cmd, shell=True)
-            
-            fe_cmd = 'x-terminal-emulator -e "{}" FEMDcoupler_run.py --fe_worker "{}" &'.format(sys.executable, jfile)
-            subprocess.Popen(fe_cmd, shell=True)
+        spawn_worker("MD Processing ({})".format(base), [sys.executable, "create_anchors_cut_notch.py", jfile])
+        spawn_worker("FE Processing ({})".format(base), [sys.executable, "FEMDcoupler_run.py", "--fe_worker", jfile])
             
     print("All worker consoles have been successfully dispatched. This central orchestrator will now exit.")
 

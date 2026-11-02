@@ -46,6 +46,7 @@ class LammpsData:
         self.initial_comment = ""
         self.header_counts = OrderedDict()
         self.box_bounds_lines = []
+        self.box_dims = {}
         self.atom_style_info = None
         self.section_headers = {}
         self.atoms = []
@@ -114,6 +115,14 @@ def _parse_lammps_data(filepath):
 
         if any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"]):
             data.box_bounds_lines.append(ln)
+            if len(words) >= 4:
+                try:
+                    lo_val, hi_val = float(words[0]), float(words[1])
+                    if "xlo xhi" in ln: data.box_dims['x'] = [lo_val, hi_val]
+                    elif "ylo yhi" in ln: data.box_dims['y'] = [lo_val, hi_val]
+                    elif "zlo zhi" in ln: data.box_dims['z'] = [lo_val, hi_val]
+                except ValueError:
+                    pass
             current_section_name = None
             continue
 
@@ -323,14 +332,19 @@ def run_femd_merger():
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
             
+            if 'fe_min_coords' not in params and 'domain_min_coords' in params:
+                params['fe_min_coords'] = params['domain_min_coords']
+            if 'fe_max_coords' not in params and 'domain_max_coords' in params:
+                params['fe_max_coords'] = params['domain_max_coords']
+            
             # Support 'False' as a marker for the dropped axis in 2D rectangular meshes
-            falses = [i for i, v in enumerate(params.get('domain_min_coords', [])) if v is False] + \
-                     [i for i, v in enumerate(params.get('domain_max_coords', [])) if v is False]
+            falses = [i for i, v in enumerate(params.get('fe_min_coords', [])) if v is False] + \
+                     [i for i, v in enumerate(params.get('fe_max_coords', [])) if v is False]
             params['falses_in_coords'] = list(set(falses))
             
             # Treat False as None for all other logic (periodicity, unbounded bounds, etc.)
-            if 'domain_min_coords' in params: params['domain_min_coords'] = [None if v is False else v for v in params['domain_min_coords']]
-            if 'domain_max_coords' in params: params['domain_max_coords'] = [None if v is False else v for v in params['domain_max_coords']]
+            if 'fe_min_coords' in params: params['fe_min_coords'] = [None if v is False else v for v in params['fe_min_coords']]
+            if 'fe_max_coords' in params: params['fe_max_coords'] = [None if v is False else v for v in params['fe_max_coords']]
 
             datafile_path = os.path.splitext(params['output_file'])[0] + '.data'
             inpfile_path = os.path.splitext(params['output_file'])[0] + '.inp'
@@ -380,7 +394,7 @@ def run_femd_merger():
                     dropped_axis = falses[0]
                 else:
                     for i in range(3):
-                        if params['domain_min_coords'][i] is None or params['domain_max_coords'][i] is None:
+                        if params['fe_min_coords'][i] is None or params['fe_max_coords'][i] is None:
                             dropped_axis = i
                             break
             kept_axes = [0, 1, 2]
@@ -425,6 +439,7 @@ def run_femd_merger():
 
         new_atoms, new_velocities, new_bonds = [], [], []
         fe_node_id_to_new_atom_id = {}
+        all_fe_coords = []
         
         has_original_velocities = bool(lammps_data.velocities)
 
@@ -440,6 +455,7 @@ def run_femd_merger():
                 coords_3d[dropped_axis] = dropped_center
                 coords = coords_3d
                 
+            all_fe_coords.append(coords)
             new_atoms.append(_create_fe_atom_line(new_atom_id, fe_atom_type, coords, lammps_data.atom_style_info, template_parts))
             if has_original_velocities:
                 new_velocities.append("{} 0.0 0.0 0.0".format(new_atom_id))
@@ -449,6 +465,30 @@ def run_femd_merger():
             atom1_id = fe_node_id_to_new_atom_id[edge[0]]
             atom2_id = fe_node_id_to_new_atom_id[edge[1]]
             new_bonds.append("{} {} {} {}".format(new_bond_id, fe_bond_type, atom1_id, atom2_id))
+
+        if all_fe_coords and lammps_data.box_dims:
+            min_fe_x = min(c[0] for c in all_fe_coords)
+            max_fe_x = max(c[0] for c in all_fe_coords)
+            min_fe_y = min(c[1] for c in all_fe_coords)
+            max_fe_y = max(c[1] for c in all_fe_coords)
+            min_fe_z = min(c[2] for c in all_fe_coords)
+            max_fe_z = max(c[2] for c in all_fe_coords)
+
+            merged_xlo = min(lammps_data.box_dims.get('x', [min_fe_x, max_fe_x])[0], min_fe_x)
+            merged_xhi = max(lammps_data.box_dims.get('x', [min_fe_x, max_fe_x])[1], max_fe_x)
+            merged_ylo = min(lammps_data.box_dims.get('y', [min_fe_y, max_fe_y])[0], min_fe_y)
+            merged_yhi = max(lammps_data.box_dims.get('y', [min_fe_y, max_fe_y])[1], max_fe_y)
+            merged_zlo = min(lammps_data.box_dims.get('z', [min_fe_z, max_fe_z])[0], min_fe_z)
+            merged_zhi = max(lammps_data.box_dims.get('z', [min_fe_z, max_fe_z])[1], max_fe_z)
+
+            tilt_lines = [ln for ln in lammps_data.box_bounds_lines if not any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"])]
+            lammps_data.box_bounds_lines = [
+                "{:.15g} {:.15g} xlo xhi".format(merged_xlo, merged_xhi),
+                "{:.15g} {:.15g} ylo yhi".format(merged_ylo, merged_yhi),
+                "{:.15g} {:.15g} zlo zhi".format(merged_zlo, merged_zhi)
+            ] + tilt_lines
+            print("  - Updated simulation box to enclose FE mesh: x=[{:.4g}, {:.4g}], y=[{:.4g}, {:.4g}], z=[{:.4g}, {:.4g}]".format(
+                merged_xlo, merged_xhi, merged_ylo, merged_yhi, merged_zlo, merged_zhi))
 
         output_filename = os.path.splitext(os.path.basename(datafile_path))[0] + "_FEMD_merged.data"
         output_path = os.path.join(os.path.dirname(datafile_path) or '.', output_filename)

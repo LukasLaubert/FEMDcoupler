@@ -102,14 +102,14 @@ if config_filename is None:
 with open(config_filename, 'r') as f:
     params = json.load(f)
 
-domain_min_coords = params['domain_min_coords']
-domain_max_coords = params['domain_max_coords']
+fe_min_coords = params['fe_min_coords']
+fe_max_coords = params['fe_max_coords']
 
-falses = [i for i, v in enumerate(domain_min_coords) if v is False] + [i for i, v in enumerate(domain_max_coords) if v is False]
+falses = [i for i, v in enumerate(fe_min_coords) if v is False] + [i for i, v in enumerate(fe_max_coords) if v is False]
 falses = list(set(falses))
 
-domain_min_coords = [None if v is False else v for v in domain_min_coords]
-domain_max_coords = [None if v is False else v for v in domain_max_coords]
+fe_min_coords = [None if v is False else v for v in fe_min_coords]
+fe_max_coords = [None if v is False else v for v in fe_max_coords]
 circular_burrito_radius = params['circular_burrito_radius']
 pbc_direction = params['pbc_direction']
 
@@ -127,11 +127,11 @@ if fe_dimensionality == '2d':
         if len(falses) == 1:
             dropped_axis = falses[0]
         elif len(falses) > 1:
-            raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in domain_min_coords/domain_max_coords. Found False at indices: {}".format(falses))
+            raise ValueError("For 2D rectangular meshes, exactly ONE axis can be False in fe_min_coords/fe_max_coords. Found False at indices: {}".format(falses))
         else:
-            nones = [i for i, v in enumerate(domain_min_coords) if v is None]
+            nones = [i for i, v in enumerate(fe_min_coords) if v is None]
             if len(nones) != 1:
-                raise ValueError("For 2D rectangular meshes, exactly ONE domain_min_coords axis must be None or False. Found Nones: {}".format(nones))
+                raise ValueError("For 2D rectangular meshes, exactly ONE fe_min_coords axis must be None or False. Found Nones: {}".format(nones))
             dropped_axis = nones[0]
     kept_axes.remove(dropped_axis)
 
@@ -184,7 +184,7 @@ if fe_dimensionality == '2d' and notch_width is not None and (notch_normal - 1) 
 # We scale all geometry down if needed, generate the mesh, and scale the .inp nodes back up.
 scale_factor = 1.0
 max_abs_coord = 0.0
-for c in domain_min_coords + domain_max_coords:
+for c in fe_min_coords + fe_max_coords:
     if c is not None and c is not False:
         max_abs_coord = max(max_abs_coord, abs(c))
 
@@ -194,8 +194,8 @@ if max_abs_coord > 50000.0:
 if scale_factor != 1.0:
     print("INFO: ACIS engine limit detected (max coord {}). Internally scaling geometry by {:.6e} to prevent failures.".format(max_abs_coord, scale_factor))
     for i in range(3):
-        if domain_min_coords[i] is not None and domain_min_coords[i] is not False: domain_min_coords[i] *= scale_factor
-        if domain_max_coords[i] is not None and domain_max_coords[i] is not False: domain_max_coords[i] *= scale_factor
+        if fe_min_coords[i] is not None and fe_min_coords[i] is not False: fe_min_coords[i] *= scale_factor
+        if fe_max_coords[i] is not None and fe_max_coords[i] is not False: fe_max_coords[i] *= scale_factor
     
     if circular_burrito_radius is not None: circular_burrito_radius *= scale_factor
     bridge_thickness *= scale_factor
@@ -1088,8 +1088,8 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
 
     is_cut_globally_active = any(ct is not None for ct in in_cut_width)
     is_notch_globally_active = in_notch_width is not None
-    user_min_map = {'x': domain_min_coords[0], 'y': domain_min_coords[1], 'z': domain_min_coords[2]}
-    user_max_map = {'x': domain_max_coords[0], 'y': domain_max_coords[1], 'z': domain_max_coords[2]}
+    user_min_map = {'x': fe_min_coords[0], 'y': fe_min_coords[1], 'z': fe_min_coords[2]}
+    user_max_map = {'x': fe_max_coords[0], 'y': fe_max_coords[1], 'z': fe_max_coords[2]}
 
     if circular_burrito_radius is not None:
         axes = ['x', 'y', 'z']
@@ -1904,7 +1904,7 @@ def run_meshing_process():
             sectioning_param = 'csg' if fe_element_shape == 'tet' else 'datum'
 
         overall_part_bounds, physical_partition_coords, md_interface_bounds, boun_set_bounds = calculate_dimensions(
-            lammps_box_orig, domain_min_coords, domain_max_coords, bridge_thickness, tol, full_elem_bridge,
+            lammps_box_orig, fe_min_coords, fe_max_coords, bridge_thickness, tol, full_elem_bridge,
             cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
             have_padding, default_mesh_size, sectioning_param
         )
