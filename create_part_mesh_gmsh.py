@@ -70,6 +70,34 @@ with open(lammps_file, 'r') as f:
         if len(parts) >= 4 and parts[2] in bounds:
             bounds[parts[2]], bounds[parts[2].replace('lo','hi')] = float(parts[0]), float(parts[1])
 
+# Apply md_center_coords shift to bounds if reading original (non-preprocessed) file
+if not (do_pre or do_post or do_equil):
+    md_center = params.get('md_center_coords')
+    if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
+        axes = ['x', 'y', 'z']
+        for i, ax in enumerate(axes):
+            val = md_center[i] if i < len(md_center) else None
+            if val is None or (isinstance(val, str) and val.lower() == 'none'):
+                continue
+            curr_c = (bounds[ax + 'lo'] + bounds[ax + 'hi']) / 2.0
+            tgt_c = None
+            if isinstance(val, (int, float)):
+                tgt_c = float(val)
+            elif isinstance(val, str) and val.lower() in ('fe_center', 'fe', 'center'):
+                is_bur = params.get('circular_burrito_radius') is not None
+                fe_min_c = params.get('fe_min_coords', params.get('domain_min_coords'))
+                fe_max_c = params.get('fe_max_coords', params.get('domain_max_coords'))
+                has_min = fe_min_c and fe_min_c[i] is not None and fe_min_c[i] is not False
+                has_max = fe_max_c and fe_max_c[i] is not None and fe_max_c[i] is not False
+                tgt_c = (float(fe_min_c[i]) + float(fe_max_c[i])) / 2.0 if (not is_bur and has_min and has_max) else 0.0
+            else:
+                try: tgt_c = float(val)
+                except ValueError: pass
+            if tgt_c is not None:
+                d_shift = tgt_c - curr_c
+                bounds[ax + 'lo'] += d_shift
+                bounds[ax + 'hi'] += d_shift
+
 # ==============================================================================
 # Geometric Math & Bounding Boxes
 # ==============================================================================

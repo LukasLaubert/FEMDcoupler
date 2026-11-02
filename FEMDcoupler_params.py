@@ -45,14 +45,15 @@ class ParamConfig:
     dPBC_correction = True         # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
 
     # --- MD PARAMETERS ---
-    dpd_thickness = 15  # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion
-    anchor_placement_probability = 0.8  # probability of putting an anchor atom on a particle in the bridge_thickness region; set to 0 for having no anchors
-    anchor_eligible_types = [1, 2]  # List of atom types allowed to receive anchors, format: [1,3,6,13]; if None, all atoms in BD are eligible
-    anchor_symmetric_correction = True  # if true, adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors
-    ANCHOR_ATOM_MASS_VAL = 1.0e-50      # mass of the anchor atoms (must be non-zero)
-    truncate_chains = True              # if True, truncates border chains in directions of specified fe_min_coords and/or fe_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
-    remove_molecules_threshold = None   # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
-    remove_bridge_interactions = False  # if True, removes all bonded, angle, dihedral, and improper interactions between atoms within bridging region if ALL involved atoms are inside brdige (excludes anchor bonds)
+    md_center_coords = [None, None, None]  # [x, y, z] positioning of MD system: None (keep original), "fe_center" (center MD according to FE boundaries or 0 if FE is None/unbounded), or a number (sets MD center coordinate to this value)
+    dpd_thickness = 15                     # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion
+    anchor_placement_probability = 0.8     # probability of putting an anchor atom on a particle in the bridge_thickness region; set to 0 for having no anchors
+    anchor_eligible_types = [1, 2]         # List of atom types allowed to receive anchors, format: [1,3,6,13]; if None, all atoms in BD are eligible
+    anchor_symmetric_correction = True     # if true, adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors
+    ANCHOR_ATOM_MASS_VAL = 1.0e-50         # mass of the anchor atoms (must be non-zero)
+    truncate_chains = True                 # if True, truncates border chains in directions of specified fe_min_coords and/or fe_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
+    remove_molecules_threshold = None      # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this
+    remove_bridge_interactions = False     # if True, removes all bonded, angle, dihedral, and improper interactions between atoms within bridging region if ALL involved atoms are inside brdige (excludes anchor bonds)
 
     # --- FRACTURE PARAMETERS (optional) ---
     # - GENERAL -

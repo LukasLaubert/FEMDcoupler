@@ -46,6 +46,7 @@ anchor_symmetric_correction = params['anchor_symmetric_correction']
 ANCHOR_ATOM_MASS_VAL = params['ANCHOR_ATOM_MASS_VAL']
 truncate_chains = params['truncate_chains']
 remove_bridge_interactions = params['remove_bridge_interactions']
+md_center_coords = params.get('md_center_coords')
 
 md_remove_shape = params['md_remove_shape']
 remove_molecules_threshold = params.get('remove_molecules_threshold')
@@ -277,6 +278,101 @@ def _parse_lammps_data_simplified(filepath):
                     print("WARNING: Could not parse line in {}: {}".format(section_key, line_str))
     return data
 
+
+# ==============================================================================
+# MD System Positioning (Centering / Shifting)
+# ==============================================================================
+def _apply_md_system_positioning(parsed_data, md_center_coords, fe_min_coords, fe_max_coords, circular_burrito_radius):
+    """
+    Shifts MD system atom coordinates and simulation box bounds according to md_center_coords:
+      - None (or missing): no shift in that direction.
+      - "fe_center" (or "fe", "center"): centers according to FE boundaries (average of fe_min & fe_max),
+        or 0.0 if FE has no boundary (is None/False/burrito) in that direction.
+      - number: shifts center of MD box to this exact coordinate.
+    Strictly preserves box size and relative atom positions.
+    """
+    if not md_center_coords or not any(v is not None and str(v).lower() != 'none' for v in md_center_coords):
+        return [0.0, 0.0, 0.0]
+
+    axes = ['x', 'y', 'z']
+    deltas = [0.0, 0.0, 0.0]
+
+    for i, axis in enumerate(axes):
+        val = md_center_coords[i] if i < len(md_center_coords) else None
+        if val is None or (isinstance(val, str) and val.lower() == 'none'):
+            continue
+
+        b_lo, b_hi = parsed_data['box_dims'][axis]
+        curr_center = (b_lo + b_hi) / 2.0
+
+        target_center = None
+        if isinstance(val, (int, float)):
+            target_center = float(val)
+        elif isinstance(val, str) and val.lower() in ('fe_center', 'fe', 'center'):
+            is_burrito = circular_burrito_radius is not None
+            has_fe_min = fe_min_coords and fe_min_coords[i] is not None and fe_min_coords[i] is not False
+            has_fe_max = fe_max_coords and fe_max_coords[i] is not None and fe_max_coords[i] is not False
+
+            if not is_burrito and has_fe_min and has_fe_max:
+                target_center = (float(fe_min_coords[i]) + float(fe_max_coords[i])) / 2.0
+            else:
+                target_center = 0.0
+        else:
+            try:
+                target_center = float(val)
+            except ValueError:
+                target_center = None
+
+        if target_center is not None:
+            deltas[i] = target_center - curr_center
+
+    dx, dy, dz = deltas
+    if dx == 0.0 and dy == 0.0 and dz == 0.0:
+        return deltas
+
+    # 1. Shift box dimensions
+    parsed_data['box_dims']['x'][0] += dx
+    parsed_data['box_dims']['x'][1] += dx
+    parsed_data['box_dims']['y'][0] += dy
+    parsed_data['box_dims']['y'][1] += dy
+    parsed_data['box_dims']['z'][0] += dz
+    parsed_data['box_dims']['z'][1] += dz
+
+    # 2. Update box_bounds_lines
+    new_box_lines = []
+    for line in parsed_data.get('box_bounds_lines', []):
+        if "xlo xhi" in line:
+            new_box_lines.append("{:.15g} {:.15g} xlo xhi".format(parsed_data['box_dims']['x'][0], parsed_data['box_dims']['x'][1]))
+        elif "ylo yhi" in line:
+            new_box_lines.append("{:.15g} {:.15g} ylo yhi".format(parsed_data['box_dims']['y'][0], parsed_data['box_dims']['y'][1]))
+        elif "zlo zhi" in line:
+            new_box_lines.append("{:.15g} {:.15g} zlo zhi".format(parsed_data['box_dims']['z'][0], parsed_data['box_dims']['z'][1]))
+        else:
+            new_box_lines.append(line)
+    parsed_data['box_bounds_lines'] = new_box_lines
+
+    # 3. Shift atom coordinates
+    atom_style_info = parsed_data.get('atom_style_info')
+    x_idx = atom_style_info['x_idx'] if atom_style_info else 3
+    y_idx = atom_style_info['y_idx'] if atom_style_info else 4
+    z_idx = atom_style_info['z_idx'] if atom_style_info else 5
+
+    for atom in parsed_data['atoms']:
+        atom['x'] += dx
+        atom['y'] += dy
+        atom['z'] += dz
+        if 'original_parts' in atom and len(atom['original_parts']) > z_idx:
+            atom['original_parts'][x_idx] = "{:.15g}".format(atom['x'])
+            atom['original_parts'][y_idx] = "{:.15g}".format(atom['y'])
+            atom['original_parts'][z_idx] = "{:.15g}".format(atom['z'])
+
+    print("\nMD System Positioning: applied translation dx={:.4f}, dy={:.4f}, dz={:.4f}".format(dx, dy, dz))
+    print("  Shifted box bounds: x=[{:.4f}, {:.4f}], y=[{:.4f}, {:.4f}], z=[{:.4f}, {:.4f}]".format(
+        parsed_data['box_dims']['x'][0], parsed_data['box_dims']['x'][1],
+        parsed_data['box_dims']['y'][0], parsed_data['box_dims']['y'][1],
+        parsed_data['box_dims']['z'][0], parsed_data['box_dims']['z'][1]))
+
+    return deltas
 
 # ==============================================================================
 # Overall MD Bounds Calculation
@@ -897,6 +993,9 @@ def run_anchor_cut_process():
             raise ValueError("Incomplete box dimensions in LAMMPS data.")
         if not parsed_data['atoms']:
             raise ValueError("No atom data parsed from LAMMPS file.")
+        
+        # Apply MD System Positioning (centering / shifting)
+        _apply_md_system_positioning(parsed_data, md_center_coords, fe_min_coords, fe_max_coords, circular_burrito_radius)
         
         if circular_burrito_radius is not None:
             print("INFO: Cylindrical 'burrito' mode detected. Recalculating domain center based on LAMMPS box.")

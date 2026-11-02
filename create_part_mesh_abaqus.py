@@ -1899,6 +1899,33 @@ def run_meshing_process():
         if scale_factor != 1.0:
             for key in lammps_box_orig:
                 lammps_box_orig[key] *= scale_factor
+
+        # Apply md_center_coords shift to box bounds if reading original (non-preprocessed) file
+        if not (do_pre or do_post or do_equil):
+            md_center = params.get('md_center_coords')
+            if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
+                axes = ['x', 'y', 'z']
+                for i, ax in enumerate(axes):
+                    val = md_center[i] if i < len(md_center) else None
+                    if val is None or (isinstance(val, str) and val.lower() == 'none'):
+                        continue
+                    curr_c = (lammps_box_orig[ax + 'lo'] + lammps_box_orig[ax + 'hi']) / 2.0
+                    tgt_c = None
+                    if isinstance(val, (int, float)):
+                        tgt_c = float(val) * scale_factor
+                    elif isinstance(val, str) and val.lower() in ('fe_center', 'fe', 'center'):
+                        is_bur = circular_burrito_radius is not None
+                        has_min = fe_min_coords and fe_min_coords[i] is not None and fe_min_coords[i] is not False
+                        has_max = fe_max_coords and fe_max_coords[i] is not None and fe_max_coords[i] is not False
+                        tgt_c = (float(fe_min_coords[i]) + float(fe_max_coords[i])) / 2.0 if (not is_bur and has_min and has_max) else 0.0
+                    else:
+                        try: tgt_c = float(val) * scale_factor
+                        except ValueError: pass
+                    if tgt_c is not None:
+                        d_shift = tgt_c - curr_c
+                        lammps_box_orig[ax + 'lo'] += d_shift
+                        lammps_box_orig[ax + 'hi'] += d_shift
+
         sectioning_param = str(params.get('sectioning', 'auto')).lower()
         if sectioning_param == 'auto':
             sectioning_param = 'csg' if fe_element_shape == 'tet' else 'datum'
