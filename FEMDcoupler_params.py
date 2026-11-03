@@ -8,6 +8,7 @@ class ParamConfig:
     # BD: Bridging Domain      -> The transition/overlap region between FE and MD
     
     # --- PATH & FILE HANDLING ----
+    md_input_mode = None            # None: one input; "multi_setup": separate setups; "multi_domain": one setup with multiple domains; "combined": multiple setups with multiple domains
     lammps_file = "../equilSystems/silica_quench026_100x100x50_5.data"  # specify a file name with (optional) a path; if "None" (without ""), uses first file with ".data" extension in current path. Also supports lists ["sys1.data", "sys2.data"] or wildcards "sys*.data" for parallel execution of multiple data files.
     output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
     generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
@@ -28,8 +29,7 @@ class ParamConfig:
     sectioning = "datum"           # "datum" (default grid slicing for hex compatibility) or "CSG" (Constructive Solid Geometry for perfectly localized domain boundaries, recommended for tet meshes)
     bridge_thickness = 12  # FE extends this much into MD box, creating the BD
     default_mesh_size = 10  # default mesh size, which is automatically adapted to match the domain sizes well
-    mesh_coarsening_factor = 3     # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1 # NOT IMPLEMENTED
-    mesh_coarsening_variant = "step_coarse"   # "step_fine" or "step_coarse"
+    mesh_coarsening_factor = 3     # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1
     tol = 1e-6
     
     boundary_sets_file = "boundary_sets.json" # Specifies additional sets (nodes, lines, areas) as topological constraints on BOUN_* surfaces. Set to a filename (e.g., "boundary_sets.json") to enable, or None to disable.

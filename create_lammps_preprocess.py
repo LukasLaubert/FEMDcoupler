@@ -821,9 +821,13 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
         print("-" * 35 + " {} RUN PREPARATION ".format(mode_label) + "-" * 35)
 
         if is_cluster:
-            cluster_dir = output_file_base + ".cluster"
+            shared_cluster_dir = params.get('lammps_cluster_dir')
+            cluster_dir = os.path.join(shared_cluster_dir, os.path.basename(output_file_base)) if shared_cluster_dir else output_file_base + ".cluster"
             if not os.path.exists(cluster_dir):
-                os.makedirs(cluster_dir)
+                try:
+                    os.makedirs(cluster_dir)
+                except OSError:
+                    if not os.path.isdir(cluster_dir): raise
 
             # 1. Copy data file to cluster dir
             shutil.copy2(intermediate_data_path, os.path.join(cluster_dir, os.path.basename(intermediate_data_path)))
@@ -847,7 +851,7 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
             job_path = os.path.join(cluster_dir, job_filename)
             
             job_lines = [
-                params.get('lammps_cluster_header', '#!/bin/bash\n#SBATCH --time=24:00:00'),
+                params.get('lammps_cluster_header') or '#!/bin/bash\n#SBATCH --time=24:00:00',
                 "",
                 "input_file=$1",
                 "if [ -z \"$input_file\" ]; then echo 'Error: No input file specified'; exit 1; fi",
@@ -855,8 +859,8 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
                 "cd \"$SIM_DIR\"",
                 "",
                 "{} {} -in \"$(basename \"$input_file\")\" -log none".format(
-                    params.get('lammps_cluster_srun_cmd', 'srun'),
-                    params.get('lammps_cluster_lammps_cmd', 'lmp')
+                    params.get('lammps_cluster_srun_cmd') or 'srun',
+                    params.get('lammps_cluster_lammps_cmd') or 'lmp'
                 ),
                 "echo \"Simulation Completed.\""
             ]
@@ -865,21 +869,24 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
             with open(job_path, "w", newline='\n') as f:
                 f.write("\n".join(job_lines))
 
-            sh_filename = "submit.sh"
-            sh_path = os.path.join(cluster_dir, sh_filename)
-            sh_lines = ["#!/bin/bash", "sbatch {} {}".format(job_filename, script_filename)]
-            with open(sh_path, "w", newline='\n') as f:
-                f.write("\n".join(sh_lines))
+            sh_path = os.path.join(cluster_dir, "submit.sh")
+            if not params.get('lammps_cluster_dir'):
+                with open(sh_path, "w", newline='\n') as f:
+                    f.write("#!/bin/bash\nsbatch {} {}\n".format(job_filename, script_filename))
             
             # Change file permissions for Unix compatibility
             try:
                 os.chmod(job_path, 0o755)
-                os.chmod(sh_path, 0o755)
+                if os.path.exists(sh_path): os.chmod(sh_path, 0o755)
             except:
                 pass
                 
+            if shared_cluster_dir:
+                with open(os.path.join(cluster_dir, '.ready'), 'w') as ready:
+                    ready.write('ready\n')
             print("Cluster files generated in: {}".format(cluster_dir))
-            print("Instruction: Copy folder to cluster, then: chmod 755 *; ./submit.sh")
+            if not shared_cluster_dir:
+                print("Instruction: Copy folder to cluster, then: chmod 755 *; ./submit.sh")
             print("When finished, copy results back to: {}".format(os.path.dirname(final_data_path) or "."))
             wait_target = os.path.join(cluster_dir, os.path.basename(final_data_path))
         else:

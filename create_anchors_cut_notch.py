@@ -5,6 +5,7 @@ import traceback
 import math
 import sys
 import json
+import time
 
 
 # ==============================================================================
@@ -19,6 +20,8 @@ if not config_filename.endswith('.json'):
 
 with open(config_filename, 'r') as f:
     params = json.load(f)
+if params.get('md_domains'):
+    raise RuntimeError('Multi-domain generation is not yet implemented; refusing to process only one MD domain.')
 
 fe_min_raw = params.get('fe_min_coords', params.get('domain_min_coords', [None, None, None]))
 fe_max_raw = params.get('fe_max_coords', params.get('domain_max_coords', [None, None, None]))
@@ -399,7 +402,7 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
                                 in_cut_width, in_cut_shift,
                                 in_notch_width, in_notch_normal, in_notch_plane,
                                 in_notch_shift, in_notch_depth,
-                                remove_shape, tol_val):
+                                remove_shape, tol_val, notch_source_box=None):
     atom_ids_to_delete = set()
     axes_map = {0: 'x', 1: 'y', 2: 'z'}
     npg = {} # notch_params_geom dictionary
@@ -455,8 +458,9 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
         npg['shifted_center_N'] = center_N_overall_box + ns_val
         npg['half_thick_N'] = nt_val / 2.0
 
-        surface_P_md = lammps_data_box_dims[plane_param_ax_char][1] if is_plane_pos_side else lammps_data_box_dims[plane_param_ax_char][0]
-        dim_P_md = lammps_data_box_dims[plane_param_ax_char][1] - lammps_data_box_dims[plane_param_ax_char][0]
+        notch_box = notch_source_box or lammps_data_box_dims
+        surface_P_md = notch_box[plane_param_ax_char][1] if is_plane_pos_side else notch_box[plane_param_ax_char][0]
+        dim_P_md = notch_box[plane_param_ax_char][1] - notch_box[plane_param_ax_char][0]
         actual_depth_for_md_removal = 0
 
         if nd_user is None:
@@ -471,10 +475,10 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
 
             if is_plane_pos_side:
                 actual_depth_for_md_removal = surface_P_md - notch_tip_coord_overall
-                actual_depth_for_md_removal = min(actual_depth_for_md_removal, surface_P_md - lammps_data_box_dims[plane_param_ax_char][0]) 
+                actual_depth_for_md_removal = min(actual_depth_for_md_removal, surface_P_md - notch_box[plane_param_ax_char][0]) 
             else: 
                 actual_depth_for_md_removal = notch_tip_coord_overall - surface_P_md
-                actual_depth_for_md_removal = min(actual_depth_for_md_removal, lammps_data_box_dims[plane_param_ax_char][1] - surface_P_md) 
+                actual_depth_for_md_removal = min(actual_depth_for_md_removal, notch_box[plane_param_ax_char][1] - surface_P_md) 
             actual_depth_for_md_removal = max(0, actual_depth_for_md_removal) 
 
         npg['use_rect_lead_in'] = False
@@ -499,10 +503,18 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
         
         if is_plane_pos_side:
             npg['cube_plane_min'] = surface_P_md - actual_depth_for_md_removal
-            npg['cube_plane_max'] = surface_P_md
+            npg['cube_plane_max'] = overall_md_bounds[plane_param_ax_char + '_max'] if notch_source_box else surface_P_md
         else:
-            npg['cube_plane_min'] = surface_P_md
+            npg['cube_plane_min'] = overall_md_bounds[plane_param_ax_char + '_min'] if notch_source_box else surface_P_md
             npg['cube_plane_max'] = surface_P_md + actual_depth_for_md_removal
+        if notch_source_box and remove_shape == 'ellipse':
+            npg['use_rect_lead_in'] = True
+            if is_plane_pos_side:
+                npg['rect_lead_in_max_P'] = overall_md_bounds[plane_param_ax_char + '_max']
+                npg['rect_lead_in_min_P'] = min(npg['rect_lead_in_min_P'], surface_P_md)
+            else:
+                npg['rect_lead_in_min_P'] = overall_md_bounds[plane_param_ax_char + '_min']
+                npg['rect_lead_in_max_P'] = max(npg['rect_lead_in_max_P'], surface_P_md)
         
         npg['cube_normal_min'] = npg['shifted_center_N'] - npg['half_thick_N']
         npg['cube_normal_max'] = npg['shifted_center_N'] + npg['half_thick_N']
@@ -1242,6 +1254,7 @@ def run_anchor_cut_process():
                 'fe_min_coords': fe_min_coords,
                 'fe_max_coords': fe_max_coords,
                 'bridge_thickness': bridge_thickness,
+                'lammps_cluster_dir': params.get('lammps_cluster_dir'),
                 'lammps_cluster_srun_cmd': params.get('lammps_cluster_srun_cmd', 'srun'),
                 'lammps_cluster_lammps_cmd': params.get('lammps_cluster_lammps_cmd', 'lmp'),
                 'lammps_cluster_header': params.get('lammps_cluster_header')
@@ -1268,18 +1281,57 @@ def run_anchor_cut_process():
             print("Box dimensions and atom coordinates updated from: {}".format(os.path.basename(processed_path)))
             print("-"*50 + "\n")
 
+        # Share the final preprocessed bounds before any domain applies cracks.
+        group_file = params.get('md_group_file')
+        if group_file:
+            bounds_file = output_file + '_bounds.json'
+            with open(bounds_file + '.tmp', 'w') as f:
+                json.dump(parsed_data['box_dims'], f)
+            os.replace(bounds_file + '.tmp', bounds_file)
+            print('Waiting for all MD domain bounds...', flush=True)
+            while not os.path.isfile(group_file):
+                time.sleep(1)
+            with open(group_file, 'r') as f:
+                group_geometry = json.load(f)
+
         # ==================================================================
         # PHASE 2: Notch/Cut atom removal (uses post-minimization box dims)
         # ==================================================================
-        any_cut = any(c is not None for c in cut_width)
-        any_notch = notch_width is not None
+        fracture_domains = group_geometry['md_domains'] if group_file else [params]
+        any_cut = any(any(c is not None for c in domain.get('cut_width', [None]*3)) for domain in fracture_domains)
+        any_notch = any(domain.get('notch_width') is not None for domain in fracture_domains)
         if any_cut or any_notch:
-            atom_ids_to_delete_2 = _identify_atoms_for_removal(
-                parsed_data['atoms'], overall_md_bounds, parsed_data['box_dims'],
-                cut_width, cut_shift,
-                notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
-                md_remove_shape, tol
-            )
+            atom_ids_to_delete_2 = set()
+            if group_file:
+                shared_boxes = group_geometry['md_domain_bounds']
+                axes = ['x', 'y', 'z']
+                lo = [fe_min_coords[i] if fe_min_coords[i] is not None else min(b[axis+'lo'] for b in shared_boxes) for i, axis in enumerate(axes)]
+                hi = [fe_max_coords[i] if fe_max_coords[i] is not None else max(b[axis+'hi'] for b in shared_boxes) for i, axis in enumerate(axes)]
+                if circular_burrito_radius is not None:
+                    for i, axis in enumerate(axes):
+                        if i != pbc_direction - 1:
+                            center = sum((b[axis+'lo'] + b[axis+'hi']) / 2.0 for b in shared_boxes) / len(shared_boxes)
+                            lo[i], hi[i] = center - circular_burrito_radius, center + circular_burrito_radius
+                shared_bounds = {axis + side: (lo[i] if side == '_min' else hi[i]) for i, axis in enumerate(axes) for side in ('_min', '_max')}
+            else:
+                shared_bounds = overall_md_bounds
+            for index, domain in enumerate(fracture_domains):
+                cw = domain.get('cut_width', [None]*3)
+                nw = domain.get('notch_width')
+                if not any(c is not None for c in cw) and nw is None:
+                    continue
+                nd = domain.get('notch_depth')
+                if group_file and nw is not None and nd is None:
+                    axis = axes[abs(domain['notch_plane']) - 1]
+                    center = (shared_boxes[index][axis+'lo'] + shared_boxes[index][axis+'hi']) / 2.0
+                    surface = shared_bounds[axis + ('_max' if domain['notch_plane'] > 0 else '_min')]
+                    nd = abs(surface - center)
+                source_box = {axis: [shared_boxes[index][axis+'lo'], shared_boxes[index][axis+'hi']] for axis in axes} if group_file else None
+                atom_ids_to_delete_2.update(_identify_atoms_for_removal(
+                    parsed_data['atoms'], shared_bounds, parsed_data['box_dims'], cw, domain.get('cut_shift', [None]*3),
+                    nw, domain.get('notch_normal'), domain.get('notch_plane'), domain.get('notch_shift'), nd,
+                    domain.get('md_remove_shape'), tol, source_box
+                ))
             if atom_ids_to_delete_2:
                 print("Marked {} atoms for deletion (notch/cut).".format(len(atom_ids_to_delete_2)))
 

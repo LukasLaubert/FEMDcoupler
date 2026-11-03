@@ -12,8 +12,9 @@ The workflow is orchestrated through a series of Python scripts that use Gmsh or
 - **Fracture Mechanics**: Optionally introduces pre-cracks into the model.
     - **Notches**: Create notches starting from the outer surface/edge with configurable width, depth, and orientation.
     - **Cutouts**: Insert internal voids or channels (elliptical or cuboid) through the entire model.
+- **Multiple MD Systems in One Setup**: Optionally places several independently configurable MD regions (each from its own LAMMPS data file) inside a single shared FE domain, each with its own boundary treatment and bridging domain.
 - **Periodic Boundary Support**: Post-processes the generated mesh to ensure node-for-node alignment for hex/quad meshes, allowing node-based affine constraints to establish mesh periodicity.
-- **Custom Boundary Sets**: Allows defining arbitrary point, line, strip, and patch sets on boundary surfaces.
+- **Custom Boundary Sets**: Allows defining arbitrary point, line, strip, and patch sets on FE boundary surfaces.
 - **FE-MD Interface Handling**:
     - **Anchor Atoms**: Probabilistically places anchor atoms in the bridging region between the FE and MD domains to facilitate coupling.
     - **Interaction Management**: Can automatically remove interactions at the boundary of the bridging region to avoid interactions between particles at non-periodic boundaries.
@@ -131,4 +132,4 @@ The `FEMDcoupler` toolkit follows this sequence to build the final model:
 
 ## License
 
-This software is distributed under the MIT License. See the `LICENSE` file for more details.
+MIT License, Copyright (c) 2025 Lukas Laubert. See `LICENSE`.

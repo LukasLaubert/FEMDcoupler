@@ -10,7 +10,6 @@ import importlib.util
 def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
         params = json.load(f)
-        
     shape = str(params.get('fe_element_shape', 'hex')).lower()
     if shape not in ('hex', 'quad', 'tet', 'tri'):
         raise ValueError("Invalid fe_element_shape '{}'. Must be one of: 'hex', 'quad', 'tet', 'tri'.".format(shape))
@@ -44,6 +43,22 @@ def execute_fe_worker(json_file):
         output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
 
         # --- Wait for LAMMPS preprocessing output before starting FE mesher ---
+        if params.get('md_domains'):
+            base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+            group_file = base + '_domains.json'
+            fail_file = base + '_failed.txt'
+            while not os.path.exists(group_file):
+                if os.path.exists(fail_file):
+                    with open(fail_file) as ff: err = ff.read()
+                    raise RuntimeError("MD processing failed: " + err)
+                time.sleep(1)
+            with open(group_file) as f:
+                geometry = json.load(f)
+            params['md_domain_bounds'] = geometry['md_domain_bounds']
+            params['md_fracture_domains'] = geometry['md_domains']
+            params['lammps_file'] = params['output_file'] + '_md1.data'
+            with open(json_abs, 'w') as f:
+                json.dump(params, f, indent=4)
         exec_mode = params.get('lammps_execution_mode', 'local').lower()
         min_param = params.get('lammps_minimization', False)
         do_pre  = min_param in (True, 'pre', 'dual')
@@ -52,7 +67,7 @@ def execute_fe_worker(json_file):
         needs_lammps_output = do_pre or do_post or do_equil
         waits_externally = exec_mode in ('slurm', 'cluster', 'manual')
 
-        if needs_lammps_output and waits_externally:
+        if not params.get('md_domains') and needs_lammps_output and waits_externally:
             output_file_base = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0]
             if do_post:
                 target_data_path = output_file_base + "_3bounTrunPostMin.data"
@@ -133,6 +148,85 @@ def execute_fe_worker(json_file):
             pass
         sys.exit(1)
 
+def run_md_domains(json_file):
+    """Run independent MD workers and package their cluster jobs together."""
+    with open(json_file) as f:
+        params = json.load(f)
+    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+    cluster_dir = base + '.cluster'
+    group_file = base + '_domains.json'
+    fail_file = base + '_failed.txt'
+    bounds_files = ['{}_md{}_bounds.json'.format(base, i) for i in range(1, len(params['md_domains']) + 1)]
+    for f in bounds_files + [group_file, fail_file]:
+        if os.path.exists(f):
+            try: os.remove(f)
+            except OSError: pass
+    workers, jobs = [], []
+    script = os.path.abspath('create_anchors_cut_notch.py')
+    for index, domain in enumerate(params['md_domains'], 1):
+        mode = str(domain.get('lammps_execution_mode', 'local')).lower()
+        if mode in ('slurm', 'cluster') and (domain.get('lammps_minimization') or domain.get('lammps_equilibration')):
+            sub = os.path.basename('{}_md{}'.format(base, index))
+            if os.path.exists(os.path.join(cluster_dir, sub)):
+                raise RuntimeError('Cluster job folder already exists: {}. Choose a new output name to avoid reusing old results.'.format(os.path.join(cluster_dir, sub)))
+    for index, domain in enumerate(params['md_domains'], 1):
+        name = '{}_md{}'.format(base, index)
+        domain = dict(domain, output_file=name, extra_setup_folder=False, md_group_file=group_file)
+        domain.pop('md_domains', None)
+        mode = str(domain.get('lammps_execution_mode', 'local')).lower()
+        needs_preprocessing = bool(domain.get('lammps_minimization') or domain.get('lammps_equilibration'))
+        if mode in ('slurm', 'cluster') and needs_preprocessing:
+            domain['lammps_cluster_dir'] = cluster_dir
+            sub = os.path.basename(name)
+            jobs.append((sub, sub + '.job', sub + '_preprocess.in'))
+        filename = name + '.json'
+        with open(filename, 'w') as f:
+            json.dump(domain, f, indent=4)
+        workers.append(subprocess.Popen([sys.executable, script, filename]))
+    try:
+        if jobs:
+            while not all(os.path.isfile(os.path.join(cluster_dir, sub, '.ready')) for sub, _, _ in jobs):
+                if any(worker.poll() not in (None, 0) for worker in workers):
+                    raise RuntimeError('An MD worker failed while preparing cluster jobs.')
+                time.sleep(1)
+            for sub, _, _ in jobs:
+                try: os.remove(os.path.join(cluster_dir, sub, '.ready'))
+                except OSError: pass
+            submit = os.path.join(cluster_dir, 'submit.sh')
+            with open(submit, 'w', newline='\n') as f:
+                f.write('#!/bin/bash\nset -e\ncd "$(dirname "$0")"\n')
+                for sub, job, inp in jobs:
+                    f.write('(cd "{}" && sbatch "{}" "{}")\n'.format(sub, job, inp))
+            print('Cluster jobs ready in {}. Copy the entire folder to the cluster and run ./submit.sh.'.format(cluster_dir), flush=True)
+        while not all(os.path.isfile(path) for path in bounds_files):
+            if any(worker.poll() is not None for worker in workers):
+                raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
+            time.sleep(1)
+        bounds = []
+        for path in bounds_files:
+            with open(path) as f:
+                box = json.load(f)
+            bounds.append({axis + side: box[axis][i] for axis in 'xyz' for i, side in enumerate(('lo', 'hi'))})
+        geometry = {'md_domain_bounds': bounds, 'md_domains': params['md_domains']}
+        with open(group_file + '.tmp', 'w') as f:
+            json.dump(geometry, f, indent=4)
+        os.replace(group_file + '.tmp', group_file)
+        while any(worker.poll() is None for worker in workers):
+            if any(worker.poll() not in (None, 0) for worker in workers):
+                raise RuntimeError('An MD domain worker failed.')
+            time.sleep(1)
+        if any(worker.returncode != 0 for worker in workers):
+            raise RuntimeError('An MD domain worker failed with exit code {}.'.format([w.returncode for w in workers]))
+    except Exception as e:
+        with open(fail_file, 'w') as ff: ff.write(str(e))
+        raise
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait()
+
+
 def find_linux_terminal():
     """Detects available graphical terminal emulator on POSIX systems if a display is present."""
     has_display = bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
@@ -198,27 +292,100 @@ def load_param_config(params_path=None):
         raise AttributeError("Parameter file '{}' does not define class 'ParamConfig'.".format(abs_params))
     return mod.ParamConfig
 
+# MD values that are themselves lists, rather than lists of scalar domain values.
+_MD_LIST_VALUES = {'md_center_coords', 'anchor_eligible_types', 'cut_width', 'cut_shift'}
+_MD_PARAMETERS = {
+    'md_center_coords', 'dpd_thickness', 'anchor_placement_probability',
+    'anchor_eligible_types', 'anchor_symmetric_correction', 'ANCHOR_ATOM_MASS_VAL',
+    'truncate_chains', 'remove_molecules_threshold', 'remove_bridge_interactions',
+    'md_remove_shape', 'cut_width', 'cut_shift', 'notch_width', 'notch_normal',
+    'notch_plane', 'notch_shift', 'notch_depth', 'lammps_potential_file',
+    'lammps_units', 'lammps_pressure_target', 'lammps_kill_stray_distance',
+    'lammps_fixed_boun_extension', 'lammps_export_fixed_boundary',
+    'lammps_neutralize_dipole', 'lammps_minimization', 'lammps_min_style',
+    'lammps_min_criteria', 'lammps_min_thickness', 'lammps_equilibration',
+    'lammps_equil_steps', 'lammps_equil_timestep', 'lammps_equil_temp',
+    'lammps_equil_damp', 'lammps_equil_thickness', 'lammps_execution_mode',
+    'lammps_local_command', 'lammps_cluster_srun_cmd',
+    'lammps_cluster_lammps_cmd', 'lammps_cluster_header'
+}
+
+
+def _expand_input_files(value):
+    if value is None or (isinstance(value, str) and value.lower() == 'none'):
+        return sorted(glob.glob('*.data'))
+    items = value if isinstance(value, list) else [value]
+    files = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError('Every MD input must be a filename or wildcard.')
+        matches = sorted(glob.glob(item)) if glob.has_magic(item) else [item]
+        if not matches:
+            raise ValueError('No MD input files match {!r}.'.format(item))
+        files.extend(matches)
+    return files
+
+
+def _resolve_domain_values(name, value, count):
+    """Broadcast one value, or validate one value per MD domain."""
+    if not isinstance(value, list):
+        return [value] * count
+    if name in _MD_LIST_VALUES and not any(isinstance(v, list) for v in value):
+        if name != 'anchor_eligible_types' or any(v is not None for v in value):
+            return [value] * count
+    if len(value) not in (1, count):
+        raise ValueError('{} has {} values but this setup has {} MD domains.'.format(name, len(value), count))
+    return value * count if len(value) == 1 else value
+
+
+def _resolve_multidomain_params(params, domains, combined=False, setup_index=0, setup_count=1):
+    """Resolve per-domain values; in combined mode, outer lists select setups."""
+    resolved = [dict(params, lammps_file=os.path.abspath(path).replace('\\', '/')) for path in domains]
+    for name in _MD_PARAMETERS.intersection(params):
+        value = params[name]
+        if combined and isinstance(value, list):
+            # A plain vector/type list remains a shared value. Other lists carry
+            # an explicit setup level; list-valued MD parameters require one
+            # additional level for each setup/domain value.
+            list_value = name in _MD_LIST_VALUES
+            if not list_value or any(isinstance(v, list) for v in value):
+                min_depth = 3 if list_value else 2
+                def list_depth(item):
+                    return 1 + max([list_depth(v) for v in item] or [0]) if isinstance(item, list) else 0
+                if list_depth(value) >= min_depth:
+                    if len(value) not in (1, setup_count):
+                        raise ValueError('{} has {} setup entries, expected 1 or {}.'.format(name, len(value), setup_count))
+                    value = value[0 if len(value) == 1 else setup_index]
+                elif not list_value:
+                    raise ValueError('{} must use explicit setup and domain nesting in combined mode.'.format(name))
+        values = _resolve_domain_values(name, value, len(domains))
+        for domain, domain_value in zip(resolved, values):
+            domain[name] = domain_value
+    return resolved
+
+
 def generate_json_configs(params_path=None):
     Config = load_param_config(params_path)
     
-    # 1. Expand lammps_files
+    # A missing mode preserves the original one-input-per-setup behavior.
+    mode = getattr(Config, 'md_input_mode', 'multi_setup')
     l_val = getattr(Config, 'lammps_file', None)
-    lammps_list = []
-    if l_val is None or (isinstance(l_val, str) and l_val.lower() == "none"):
-        all_data = glob.glob("*.data")
-        lammps_list = sorted(all_data) if all_data else []
-    elif isinstance(l_val, list):
-        for item in l_val:
-            if "*" in item or "?" in item:
-                lammps_list.extend(sorted(glob.glob(item)))
-            else:
-                lammps_list.append(item)
+    if mode not in (None, 'multi_setup', 'multi_domain', 'combined'):
+        raise ValueError('Invalid md_input_mode {!r}.'.format(mode))
+    if mode == 'combined':
+        if not isinstance(l_val, list) or not l_val or not all(isinstance(v, list) for v in l_val):
+            raise ValueError('combined mode requires a list of input-file lists.')
+        setup_inputs = [_expand_input_files(v) for v in l_val]
     else:
-        if "*" in l_val or "?" in l_val:
-            lammps_list.extend(sorted(glob.glob(l_val)))
-        else:
-            lammps_list.append(l_val)
-            
+        files = _expand_input_files(l_val)
+        if not files:
+            raise ValueError('No MD input files found.')
+        if mode is None and len(files) != 1:
+            raise ValueError('md_input_mode=None requires exactly one input file.')
+        setup_inputs = [files] if mode == 'multi_domain' else [[item] for item in files]
+    if any(not setup for setup in setup_inputs):
+        raise ValueError('Each setup must contain at least one MD input.')
+
     # 2. Expand output_files
     o_val = getattr(Config, 'output_file', "default_output")
     out_list = []
@@ -227,9 +394,10 @@ def generate_json_configs(params_path=None):
     else:
         out_list = [o_val]
         
-    if len(lammps_list) != len(out_list):
-        sys.stderr.write("Error: Number of matched lammps_files ({}) does not match number of output_files ({}).\n".format(len(lammps_list), len(out_list)))
-        sys.exit(1)
+    if len(setup_inputs) != len(out_list):
+        raise ValueError('Number of setups ({}) does not match number of output files ({}).'.format(len(setup_inputs), len(out_list)))
+    if len({os.path.normcase(os.path.abspath(path)) for path in out_list}) != len(out_list):
+        raise ValueError('Each setup must have a distinct output file.')
         
     # Pre-load boundary features outside the loop to prevent redundant disk I/O
     b_file = getattr(Config, 'boundary_sets_file', None)
@@ -241,7 +409,7 @@ def generate_json_configs(params_path=None):
             sys.stderr.write("WARNING: Failed to read {}: {}\n".format(b_file, e))
 
     json_files = []
-    for i in range(len(lammps_list)):
+    for i in range(len(setup_inputs)):
         params_dict = {
             key: value for key, value in vars(Config).items()
             if not key.startswith('__')
@@ -254,11 +422,12 @@ def generate_json_configs(params_path=None):
             params_dict['fe_max_coords'] = params_dict['domain_max_coords']
         
         # Resolve paths to absolute to ensure workers are directory-agnostic
-        abs_lammps = os.path.abspath(lammps_list[i]).replace('\\', '/')
         abs_output = os.path.abspath(out_list[i]).replace('\\', '/')
-        
-        params_dict['lammps_file'] = abs_lammps
+        domain_files = setup_inputs[i]
+        params_dict['lammps_file'] = os.path.abspath(domain_files[0]).replace('\\', '/')
         params_dict['output_file'] = abs_output
+        if mode in ('multi_domain', 'combined'):
+            params_dict['md_domains'] = _resolve_multidomain_params(params_dict, domain_files, mode == 'combined', i, len(setup_inputs))
 
         # Inject the pre-loaded boundary features into the worker payload
         params_dict['boundary_features'] = global_boundary_features
@@ -278,6 +447,9 @@ def main():
     if len(sys.argv) > 1:
         if sys.argv[1] == '--fe_worker':
             execute_fe_worker(sys.argv[2])
+            return
+        if sys.argv[1] == '--md_worker':
+            run_md_domains(sys.argv[2])
             return
 
     # Check for direct .json configuration inputs
@@ -325,7 +497,10 @@ def main():
     # 2. For each pair, spawn exactly one MD console and one FE console
     for jfile in json_files:
         base = os.path.basename(jfile)
-        spawn_worker("MD Processing ({})".format(base), [sys.executable, "create_anchors_cut_notch.py", jfile])
+        with open(jfile) as config_file:
+            config = json.load(config_file)
+        md_command = [sys.executable, "FEMDcoupler_run.py", "--md_worker", jfile] if config.get('md_domains') else [sys.executable, "create_anchors_cut_notch.py", jfile]
+        spawn_worker("MD Processing ({})".format(base), md_command)
         spawn_worker("FE Processing ({})".format(base), [sys.executable, "FEMDcoupler_run.py", "--fe_worker", jfile])
             
     print("All worker consoles have been successfully dispatched. This central orchestrator will now exit.")

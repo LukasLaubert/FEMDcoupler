@@ -150,6 +150,95 @@ def _parse_lammps_data(filepath):
                 data.other_sections[current_section_name].append(ln)
     return data
 
+def _combine_md_for_visualization(paths, sources):
+    """Combine supported, matching MD layouts without asserting potential compatibility."""
+    datasets = [_parse_lammps_data(path) for path in paths]
+    if not datasets or len(datasets) != len(sources):
+        raise ValueError('Expected one source filename per prepared MD domain.')
+    styles = [d.atom_style_info.style_name if d.atom_style_info else None for d in datasets]
+    if len(set(styles)) == 1 and styles[0] in ('atomic', 'charge', 'molecular', 'full'):
+        output_style = styles[0]
+    elif set(styles) <= {'charge', 'full'} and len({os.path.normcase(os.path.abspath(source)) for source in sources}) == 1:
+        output_style = 'full'
+    else:
+        raise ValueError('Unsupported or mismatched MD atom styles: {}'.format(styles))
+    combined = LammpsData()
+    combined.initial_comment = 'Combined FE/MD visualization only; not a simulation input'
+    combined.atom_style_info = _determine_atom_style_info('Atoms # ' + output_style)
+    combined.section_headers = {'Atoms': 'Atoms # ' + output_style, 'Masses': 'Masses'}
+    combined.other_sections = OrderedDict((name, []) for name in ('Angles', 'Dihedrals', 'Impropers'))
+    type_map, mass_map, original_types = {}, {}, {}
+    for source in sources:
+        source = os.path.normcase(os.path.abspath(source))
+        if source not in original_types:
+            original_types[source] = _parse_lammps_data(source).header_counts.get('atom types', 0)
+    next_ids = {'atom': 0, 'molecule': 0, 'bond': 0, 'angle': 0, 'dihedral': 0, 'improper': 0}
+    topology_types = {}
+    topology = [('Bonds', 2, 'bond'), ('Angles', 3, 'angle'), ('Dihedrals', 4, 'dihedral'), ('Impropers', 4, 'improper')]
+    include_velocities = any(d.velocities for d in datasets)
+    for domain_index, (data, source) in enumerate(zip(datasets, sources)):
+        source = os.path.normcase(os.path.abspath(source))
+        masses = {int(m[0]): m[1] for m in data.masses}
+        atom_ids, molecule_ids = {}, {}
+        velocities = {v[0]: v[1:] for v in data.velocities}
+        info = data.atom_style_info
+        for atom in data.atoms:
+            old_id, old_type = atom['id'], atom['type']
+            if old_id in atom_ids or old_type not in masses:
+                raise ValueError('Duplicate atom ID or missing mass in MD domain.')
+            key = (source, old_type, float(masses[old_type]), None if old_type <= original_types[source] else domain_index)
+            if key not in type_map:
+                type_map[key] = len(type_map) + 1
+                mass_map[type_map[key]] = masses[old_type]
+            next_ids['atom'] += 1
+            atom_ids[old_id] = next_ids['atom']
+            parts = list(atom['original_parts'])
+            if info.style_name == 'charge' and output_style == 'full':
+                parts.insert(1, '0')
+            output_info = combined.atom_style_info
+            parts[output_info.id_idx-1] = str(next_ids['atom'])
+            parts[output_info.type_idx-1] = str(type_map[key])
+            if output_info.mol_id_idx is not None:
+                old_mol = int(parts[output_info.mol_id_idx-1])
+                if old_mol > 0 and old_mol not in molecule_ids:
+                    next_ids['molecule'] += 1
+                    molecule_ids[old_mol] = next_ids['molecule']
+                parts[output_info.mol_id_idx-1] = str(molecule_ids.get(old_mol, 0))
+            combined.atoms.append(_parse_atom_line(' '.join(parts), output_info))
+            if include_velocities:
+                combined.velocities.append([next_ids['atom']] + velocities.get(old_id, [0.0, 0.0, 0.0]))
+        for section, atom_count, kind in topology:
+            entries = data.bonds if section == 'Bonds' else data.other_sections.get(section, [])
+            for entry in entries:
+                fields = list(map(int, entry if section == 'Bonds' else entry.split()))
+                if len(fields) != atom_count + 2 or any(atom not in atom_ids for atom in fields[2:]):
+                    raise ValueError('Unsupported or inconsistent {} topology.'.format(section))
+                type_key = (source, kind, fields[1])
+                if type_key not in topology_types:
+                    topology_types[type_key] = 1 + max([v for k, v in topology_types.items() if k[1] == kind] or [0])
+                next_ids[kind] += 1
+                remapped = [next_ids[kind], topology_types[type_key]] + [atom_ids[a] for a in fields[2:]]
+                if section == 'Bonds': combined.bonds.append(remapped)
+                else: combined.other_sections[section].append(' '.join(map(str, remapped)))
+            if entries: combined.section_headers[section] = section
+        for axis in ('x', 'y', 'z'):
+            lo, hi = data.box_dims[axis]
+            if axis not in combined.box_dims: combined.box_dims[axis] = [lo, hi]
+            else:
+                combined.box_dims[axis][0] = min(combined.box_dims[axis][0], lo)
+                combined.box_dims[axis][1] = max(combined.box_dims[axis][1], hi)
+    combined.masses = [[str(k), str(v)] for k, v in sorted(mass_map.items())]
+    combined.box_bounds_lines = ['{} {} {}lo {}hi'.format(*(combined.box_dims[axis] + [axis, axis])) for axis in ('x', 'y', 'z')]
+    combined.header_counts['atoms'] = len(combined.atoms)
+    combined.header_counts['atom types'] = len(combined.masses)
+    for section, _, kind in topology:
+        entries = combined.bonds if section == 'Bonds' else combined.other_sections[section]
+        if entries:
+            combined.header_counts[kind + 's'] = len(entries)
+            combined.header_counts[kind + ' types'] = max(v for k, v in topology_types.items() if k[1] == kind)
+    if combined.velocities: combined.section_headers['Velocities'] = 'Velocities'
+    return combined
+
 # --- FE Mesh Data Extraction ---
 def _parse_inp_file(filepath):
     """Robustly parse .inp file for nodes, elements, and element sets, including generate."""
@@ -228,6 +317,15 @@ def _parse_inp_file(filepath):
                     elsets[current_elset_name].update(int(p) for p in parts if p.isdigit())
                 
     return nodes, elements, elsets
+
+def _collect_sets(all_sets, prefix):
+    """Union of element IDs in sets named exactly `prefix` or `{prefix}<n>`."""
+    out = set()
+    for name, ids in all_sets.items():
+        if name == prefix or (name.startswith(prefix) and name[len(prefix):].isdigit()):
+            out.update(ids)
+    return out
+
 
 def _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names):
     EDGE_CONNECTIVITY = {
@@ -331,7 +429,6 @@ def run_femd_merger():
     try:
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
-            
             if 'fe_min_coords' not in params and 'domain_min_coords' in params:
                 params['fe_min_coords'] = params['domain_min_coords']
             if 'fe_max_coords' not in params and 'domain_max_coords' in params:
@@ -346,8 +443,11 @@ def run_femd_merger():
             if 'fe_min_coords' in params: params['fe_min_coords'] = [None if v is False else v for v in params['fe_min_coords']]
             if 'fe_max_coords' in params: params['fe_max_coords'] = [None if v is False else v for v in params['fe_max_coords']]
 
-            datafile_path = os.path.splitext(params['output_file'])[0] + '.data'
-            inpfile_path = os.path.splitext(params['output_file'])[0] + '.inp'
+            output_base = os.path.splitext(params['output_file'])[0]
+            domains = params.get('md_domains') or []
+            data_paths = [output_base + '_md{}.data'.format(i) for i in range(1, len(domains)+1)] if domains else [output_base + '.data']
+            datafile_path = data_paths[0]
+            inpfile_path = output_base + '.inp'
 
             print("Waiting for required files to merge: ")
             print("  - MD Data: {}".format(datafile_path))
@@ -355,24 +455,30 @@ def run_femd_merger():
             
             wait_start = time.time()
             last_heartbeat = wait_start
-            while not (os.path.exists(datafile_path) and os.path.exists(inpfile_path)):
+            while not (all(os.path.exists(path) for path in data_paths) and os.path.exists(inpfile_path)):
                 time.sleep(1)
                 now = time.time()
                 if now - last_heartbeat > 30:
                     elapsed = int(now - wait_start)
                     missing = []
-                    if not os.path.exists(datafile_path): missing.append("MD Data")
+                    if not all(os.path.exists(path) for path in data_paths): missing.append("MD Data")
                     if not os.path.exists(inpfile_path): missing.append("FE Mesh")
                     print("  ... still waiting for {} ({}s elapsed) ...".format(" and ".join(missing), elapsed))
                     last_heartbeat = now
             
             print("Required files found. Proceeding with merge.\n")
-            cellset_names = ["FE", "BD"] if params['bridge_cellset'] else ["FE"]
+            n_domains = len(params.get('md_domain_bounds') or []) or len(params.get('md_domains') or [])
+            if n_domains > 1:
+                cellset_names = ["FE"] + ["BD{}".format(i) for i in range(1, n_domains + 1)]
+            else:
+                cellset_names = ["FE", "BD"] if params['bridge_cellset'] else ["FE"]
         else:
             print("INFO: No config file specified, searching for default files in current directory.")
             data_files = glob.glob('*.data')
             if not data_files: raise IOError("No .data file found in current directory.")
             datafile_path = data_files[0]
+            data_paths = [datafile_path]
+            domains = []
             inp_files = glob.glob('*.inp')
             if not inp_files: raise IOError("No .inp file found in current directory.")
             inpfile_path = inp_files[0]
@@ -401,7 +507,9 @@ def run_femd_merger():
             if dropped_axis is not None:
                 kept_axes.remove(dropped_axis)
                 ax_char = ['x', 'y', 'z'][dropped_axis]
-                if params.get('lammps_original_box_bounds'):
+                if params.get('md_domain_bounds'):
+                    dropped_center = sum((box[ax_char+'lo'] + box[ax_char+'hi']) / 2.0 for box in params['md_domain_bounds']) / len(params['md_domain_bounds'])
+                elif params.get('lammps_original_box_bounds'):
                     dropped_center = (params['lammps_original_box_bounds'][ax_char+'lo'] + params['lammps_original_box_bounds'][ax_char+'hi']) / 2.0
                 else:
                     # Fallback: read box bounds from the LAMMPS data file directly
@@ -423,7 +531,14 @@ def run_femd_merger():
         fe_nodes, fe_edges = _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names)
         print("Extracted {} nodes and {} edges from FE grid.".format(len(fe_nodes), len(fe_edges)))
 
-        lammps_data = _parse_lammps_data(datafile_path)
+        if domains:
+            try:
+                lammps_data = _combine_md_for_visualization(data_paths, [d['lammps_file'] for d in domains])
+            except ValueError as e:
+                print('WARNING: Joint visualization skipped: {}'.format(e))
+                return
+        else:
+            lammps_data = _parse_lammps_data(datafile_path)
         print("Parsed {} atoms and {} bonds from LAMMPS data.".format(len(lammps_data.atoms), len(lammps_data.bonds)))
         
         if not lammps_data.atoms: raise ValueError("LAMMPS data file contains no atoms to use as a format template.")
@@ -490,7 +605,7 @@ def run_femd_merger():
             print("  - Updated simulation box to enclose FE mesh: x=[{:.4g}, {:.4g}], y=[{:.4g}, {:.4g}], z=[{:.4g}, {:.4g}]".format(
                 merged_xlo, merged_xhi, merged_ylo, merged_yhi, merged_zlo, merged_zhi))
 
-        output_filename = os.path.splitext(os.path.basename(datafile_path))[0] + "_FEMD_merged.data"
+        output_filename = os.path.basename(output_base) + "_FEMD_merged.data" if domains else os.path.splitext(os.path.basename(datafile_path))[0] + "_FEMD_merged.data"
         output_path = os.path.join(os.path.dirname(datafile_path) or '.', output_filename)
         
         _write_modified_lammps_file(output_path, lammps_data, new_atoms, new_bonds, new_velocities, fe_atom_type, fe_bond_type)
@@ -574,6 +689,12 @@ if __name__ == "__main__":
                 if params_final.get('generate_logs', False):
                     files_to_move.append(output_base + "_genFE.log")
                     files_to_move.append(output_base + "_genMD.log")
+                files_to_move.append(output_base + "_domains.json")
+                files_to_move.append(output_base + "_failed.txt")
+                for index, _ in enumerate(params_final.get('md_domains', []), 1):
+                    domain_base = output_base + '_md{}'.format(index)
+                    for suffix in ('.json', '_bounds.json', '_genMD.log', '_0bounTrunOnly.data', '_1bounTrunPreMin.data', '_2bounTrunEquil.data', '_3bounTrunPostMin.data', '_preprocess.in'):
+                        files_to_move.append(domain_base + suffix)
 
                 for fpath in files_to_move:
                     if fpath and os.path.exists(fpath):

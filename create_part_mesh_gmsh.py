@@ -32,6 +32,14 @@ config_filename = sys.argv[-1] if len(sys.argv) > 1 and '.json' in sys.argv[-1] 
 if not config_filename: raise IOError("No .json configuration file found.")
 
 with open(config_filename, 'r') as f: params = json.load(f)
+if params.get('md_domains') and not params.get('md_domain_bounds'):
+    group_file = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0] + '_domains.json'
+    if os.path.exists(group_file):
+        with open(group_file, 'r') as gf: geom = json.load(gf)
+        params['md_domain_bounds'] = geom.get('md_domain_bounds', [])
+        params['md_fracture_domains'] = geom.get('md_domains', [])
+    else:
+        raise RuntimeError('Multi-domain meshing requires domain bounds. Run via FEMDcoupler_run.py or provide md_domain_bounds.')
 
 output_file = params.get('output_file', 'default_output')
 if params.get('generate_logs', False): sys.stdout = Tee(output_file + "_genFE.log", "w")
@@ -40,63 +48,68 @@ print("======================================================================")
 print(f"  Gmsh FE Mesh Creation for {os.path.basename(config_filename)}")
 print("======================================================================")
 
-# Wait for MD Preprocessing if necessary
-min_param = params.get('lammps_minimization', False)
-do_pre = min_param in (True, 'pre', 'dual')
-do_post = min_param in ('post', 'dual')
-do_equil = bool(params.get('lammps_equilibration', False))
-
-if do_pre or do_post or do_equil:
-    target_data = os.path.splitext(output_file)[0] + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
-    print("Waiting for preprocessed MD system results...")
-    wait_start = time.time()
-    while not os.path.exists(target_data):
-        elapsed = int(time.time() - wait_start)
-        dots = "." * ((elapsed % 3) + 1)
-        sys.stdout.write("\r[Elapsed: {}s] Waiting for {} {:<3}".format(elapsed, os.path.basename(target_data), dots))
-        sys.stdout.flush()
-        time.sleep(1)
-    total_wait = int(time.time() - wait_start)
-    sys.stdout.write("\r[Elapsed: {}s] Found preprocessed MD system! Proceeding.                                 \n".format(total_wait))
-    sys.stdout.flush()
-    lammps_file = target_data
+if params.get('md_domain_bounds'):
+    domain_bounds = params['md_domain_bounds']
+    bounds = dict(domain_bounds[0])
 else:
-    lammps_file = params.get('lammps_file') or glob.glob('*.data')[0]
+    # Wait for MD Preprocessing if necessary
+    min_param = params.get('lammps_minimization', False)
+    do_pre = min_param in (True, 'pre', 'dual')
+    do_post = min_param in ('post', 'dual')
+    do_equil = bool(params.get('lammps_equilibration', False))
 
-bounds = {'xlo':0, 'xhi':0, 'ylo':0, 'yhi':0, 'zlo':0, 'zhi':0}
-with open(lammps_file, 'r') as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) >= 4 and parts[2] in bounds:
-            bounds[parts[2]], bounds[parts[2].replace('lo','hi')] = float(parts[0]), float(parts[1])
+    if do_pre or do_post or do_equil:
+        target_data = os.path.splitext(output_file)[0] + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
+        print("Waiting for preprocessed MD system results...")
+        wait_start = time.time()
+        while not os.path.exists(target_data):
+            elapsed = int(time.time() - wait_start)
+            dots = "." * ((elapsed % 3) + 1)
+            sys.stdout.write("\r[Elapsed: {}s] Waiting for {} {:<3}".format(elapsed, os.path.basename(target_data), dots))
+            sys.stdout.flush()
+            time.sleep(1)
+        total_wait = int(time.time() - wait_start)
+        sys.stdout.write("\r[Elapsed: {}s] Found preprocessed MD system! Proceeding.                                 \n".format(total_wait))
+        sys.stdout.flush()
+        lammps_file = target_data
+    else:
+        lammps_file = params.get('lammps_file') or glob.glob('*.data')[0]
 
-# Apply md_center_coords shift to bounds if reading original (non-preprocessed) file
-if not (do_pre or do_post or do_equil):
-    md_center = params.get('md_center_coords')
-    if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
-        axes = ['x', 'y', 'z']
-        for i, ax in enumerate(axes):
-            val = md_center[i] if i < len(md_center) else None
-            if val is None or (isinstance(val, str) and val.lower() == 'none'):
-                continue
-            curr_c = (bounds[ax + 'lo'] + bounds[ax + 'hi']) / 2.0
-            tgt_c = None
-            if isinstance(val, (int, float)):
-                tgt_c = float(val)
-            elif isinstance(val, str) and val.lower() in ('fe_center', 'fe', 'center'):
-                is_bur = params.get('circular_burrito_radius') is not None
-                fe_min_c = params.get('fe_min_coords', params.get('domain_min_coords'))
-                fe_max_c = params.get('fe_max_coords', params.get('domain_max_coords'))
-                has_min = fe_min_c and fe_min_c[i] is not None and fe_min_c[i] is not False
-                has_max = fe_max_c and fe_max_c[i] is not None and fe_max_c[i] is not False
-                tgt_c = (float(fe_min_c[i]) + float(fe_max_c[i])) / 2.0 if (not is_bur and has_min and has_max) else 0.0
-            else:
-                try: tgt_c = float(val)
-                except ValueError: pass
-            if tgt_c is not None:
-                d_shift = tgt_c - curr_c
-                bounds[ax + 'lo'] += d_shift
-                bounds[ax + 'hi'] += d_shift
+    bounds = {'xlo':0, 'xhi':0, 'ylo':0, 'yhi':0, 'zlo':0, 'zhi':0}
+    with open(lammps_file, 'r') as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] in bounds:
+                bounds[parts[2]], bounds[parts[2].replace('lo','hi')] = float(parts[0]), float(parts[1])
+
+    # Apply md_center_coords shift to bounds if reading original (non-preprocessed) file
+    if not (do_pre or do_post or do_equil):
+        md_center = params.get('md_center_coords')
+        if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
+            axes = ['x', 'y', 'z']
+            for i, ax in enumerate(axes):
+                val = md_center[i] if i < len(md_center) else None
+                if val is None or (isinstance(val, str) and val.lower() == 'none'):
+                    continue
+                curr_c = (bounds[ax + 'lo'] + bounds[ax + 'hi']) / 2.0
+                tgt_c = None
+                if isinstance(val, (int, float)):
+                    tgt_c = float(val)
+                elif isinstance(val, str) and val.lower() in ('fe_center', 'fe', 'center'):
+                    is_bur = params.get('circular_burrito_radius') is not None
+                    fe_min_c = params.get('fe_min_coords', params.get('domain_min_coords'))
+                    fe_max_c = params.get('fe_max_coords', params.get('domain_max_coords'))
+                    has_min = fe_min_c and fe_min_c[i] is not None and fe_min_c[i] is not False
+                    has_max = fe_max_c and fe_max_c[i] is not None and fe_max_c[i] is not False
+                    tgt_c = (float(fe_min_c[i]) + float(fe_max_c[i])) / 2.0 if (not is_bur and has_min and has_max) else 0.0
+                else:
+                    try: tgt_c = float(val)
+                    except ValueError: pass
+                if tgt_c is not None:
+                    d_shift = tgt_c - curr_c
+                    bounds[ax + 'lo'] += d_shift
+                    bounds[ax + 'hi'] += d_shift
+    domain_bounds = [bounds]
 
 # ==============================================================================
 # Geometric Math & Bounding Boxes
@@ -129,12 +142,16 @@ if is_2d and not params.get('circular_burrito_radius'):
         dropped_axis_candidate = nones[0]
 
 axes =['x', 'y', 'z']
+domain_bounds = params.get('md_domain_bounds') or [bounds]
+if len(domain_bounds) > 1:
+    bounds = {ax + side: (min if side == 'lo' else max)(b[ax + side] for b in domain_bounds) for ax in axes for side in ('lo', 'hi')}
+mean_center = [sum((b[ax+'lo'] + b[ax+'hi']) / 2.0 for b in domain_bounds) / len(domain_bounds) for ax in axes]
 
 if burrito_radius is not None:
     u_min, u_max = [None]*3,[None]*3
     for i in range(3):
         if i != pbc_dir - 1:
-            center = (bounds[f'{axes[i]}lo'] + bounds[f'{axes[i]}hi']) / 2.0
+            center = mean_center[i]
             u_min[i], u_max[i] = center - burrito_radius, center + burrito_radius
 
 pad_t = params['default_mesh_size'] if params.get('have_padding') else 0.0
@@ -161,10 +178,37 @@ if is_2d:
     dropped_axis = pbc_dir - 1 if burrito_radius else dropped_axis_candidate
     kept_axes.remove(dropped_axis)
 
+for i, first in enumerate(domain_bounds):
+    for j, second in enumerate(domain_bounds[i+1:], i+2):
+        if all(min(first[axes[k]+'hi'], second[axes[k]+'hi']) > max(first[axes[k]+'lo'], second[axes[k]+'lo']) + tol for k in (kept_axes if is_2d else range(3))):
+            print('CRITICAL WARNING: MD domains {} and {} overlap, including their bridge regions.'.format(i+1, j))
+for i, axis in enumerate(axes):
+    if u_min[i] is None or u_max[i] is None:
+        for side in ('lo', 'hi'):
+            values = [box[axis+side] for box in domain_bounds]
+            if max(values) - min(values) > tol:
+                print('WARNING: MD domain {}{} periodic bounds differ: {}. Shared FE bounds may not match every MD period.'.format(axis, side, values))
+
+domain_boxes = []
+for box in domain_bounds:
+    box_min = [box[ax+'lo'] for ax in axes]
+    box_max = [box[ax+'hi'] for ax in axes]
+    core_min = [box_min[i] + bt if u_min[i] is not None else box_min[i] for i in range(3)]
+    core_max = [box_max[i] - bt if u_max[i] is not None else box_max[i] for i in range(3)]
+    domain_boxes.append((box_min, box_max, core_min, core_max))
+
+# Numbered MD/BD set names (MD1/BD1, MD2/BD2, ...) when several MD systems share one setup
+numbered_sets = len(domain_boxes) > 1
+def _md_label(i): return 'MD{}'.format(i + 1) if numbered_sets else 'MD'
+def _bd_label(i): return 'BD{}'.format(i + 1) if numbered_sets else 'BD'
+def _md_keys(): return ['MD{}'.format(i + 1) for i in range(len(domain_boxes))] if numbered_sets else ['MD']
+def _bd_keys(): return ['BD{}'.format(i + 1) for i in range(len(domain_boxes))] if numbered_sets else ['BD']
+def _is_md_group(name): return name == 'MD' or (name.startswith('MD') and name[2:].isdigit())
+
 def map_2d(c3): return c3[kept_axes[0]], c3[kept_axes[1]], 0.0
 def map_3d(cx, cy):
     c = [0]*3; c[kept_axes[0]] = cx; c[kept_axes[1]] = cy
-    c[dropped_axis] = (l_min[dropped_axis] + l_max[dropped_axis]) / 2.0
+    c[dropped_axis] = mean_center[dropped_axis]
     return c
 
 def burrito_cross_axes():
@@ -220,6 +264,35 @@ def make_box(cmin, cmax):
     return occ.addBox(cmin[0], cmin[1], cmin[2], cmax[0]-cmin[0], cmax[1]-cmin[1], cmax[2]-cmin[2])
 
 print("\nBuilding OpenCASCADE Constructive Solid Geometry...")
+fracture_regions = []
+fracture_domains = params.get('md_fracture_domains') or ([params] if (any(w is not None for w in params.get('cut_width', [None]*3)) or params.get('notch_width') is not None) else [])
+for index, fracture in enumerate(fracture_domains):
+    margin = params['default_mesh_size'] * 10
+    for i, width in enumerate(fracture.get('cut_width', [None]*3)):
+        if width is None or (is_2d and i == dropped_axis): continue
+        lower = [part_min[k]-margin for k in range(3)]
+        upper = [part_max[k]+margin for k in range(3)]
+        center = (part_min[i]+part_max[i])/2 + (fracture.get('cut_shift', [None]*3)[i] or 0)
+        lower[i], upper[i] = center-max(abs(width), tol)/2, center+max(abs(width), tol)/2
+        fracture_regions.append((lower, upper))
+    width = fracture.get('notch_width')
+    if width is not None:
+        normal, plane = fracture['notch_normal']-1, abs(fracture['notch_plane'])-1
+        if normal == plane: raise ValueError('Notch normal and plane axes must differ.')
+        if is_2d and (normal == dropped_axis or plane == dropped_axis): continue
+        lower = [part_min[k]-margin for k in range(3)]
+        upper = [part_max[k]+margin for k in range(3)]
+        center = (part_min[normal]+part_max[normal])/2 + (fracture.get('notch_shift') or 0)
+        lower[normal], upper[normal] = center-max(abs(width), tol)/2, center+max(abs(width), tol)/2
+        positive = fracture['notch_plane'] > 0
+        surface = part_max[plane] if positive else part_min[plane]
+        depth = fracture.get('notch_depth')
+        if depth is None:
+            box = domain_bounds[index] if index < len(domain_bounds) else bounds
+            depth = abs(surface - (box[axes[plane]+'lo']+box[axes[plane]+'hi'])/2)
+        if positive: lower[plane] = surface-abs(depth)
+        else: upper[plane] = surface+abs(depth)
+        fracture_regions.append((lower, upper))
 sectioning = str(params.get('sectioning', 'auto')).lower()
 if sectioning == 'auto':
     sectioning = 'csg' if fe_element_shape == 'tet' else 'datum'
@@ -227,7 +300,7 @@ if sectioning == 'auto':
 
 if burrito_radius and not is_2d:
     ax_c = pbc_dir - 1
-    start_pt = [(l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0]
+    start_pt = list(mean_center)
     start_pt[ax_c] = pad_min[ax_c]
     v_fe = occ.addCylinder(start_pt[0], start_pt[1], start_pt[2],
                            pad_max[ax_c]-pad_min[ax_c] if ax_c==0 else 0,
@@ -236,7 +309,7 @@ if burrito_radius and not is_2d:
                            burrito_radius)
 else:
     if is_2d and burrito_radius:
-        v_fe = occ.addDisk(map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[0], map_2d([ (l_min[0]+l_max[0])/2.0, (l_min[1]+l_max[1])/2.0, (l_min[2]+l_max[2])/2.0 ])[1], 0, burrito_radius, burrito_radius)
+        v_fe = occ.addDisk(map_2d(mean_center)[0], map_2d(mean_center)[1], 0, burrito_radius, burrito_radius)
     else:
         v_fe = make_box(pad_min, pad_max)
 
@@ -255,43 +328,11 @@ if sectioning == 'csg':
         if out: vols_to_fragment.extend(out)
         
     add_intersected_box(part_min, part_max)
-    if params.get('full_elem_bridge', True): add_intersected_box(l_min, l_max)
-    add_intersected_box(md_min, md_max)
+    for box_min, box_max, core_min, core_max in domain_boxes:
+        if params.get('full_elem_bridge', True): add_intersected_box(box_min, box_max)
+        add_intersected_box(core_min, core_max)
     
-    cut_vols = []
-    for i in range(3):
-        if cut_w[i] is not None:
-            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
-            center = (pad_min[i] + pad_max[i]) / 2.0
-            cmin, cmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
-            cmin[i] = center + cs - cw/2.0
-            cmax[i] = center + cs + cw/2.0
-            cut_vols.append((dim, make_box(cmin, cmax)))
-            
-    if notch_width is not None and (not is_2d or (params['notch_normal'] - 1) != dropped_axis):
-        n_thick = max(abs(notch_width), tol)
-        n_norm = params['notch_normal'] - 1
-        n_plane = abs(params['notch_plane']) - 1
-        n_shift = params.get('notch_shift') or 0.0
-        n_depth_raw = params.get('notch_depth')
-        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
-        if n_depth_raw is None:
-            md_center_plane = (l_min[n_plane] + l_max[n_plane]) / 2.0
-            n_depth = abs(surf - md_center_plane)
-        else:
-            n_depth = abs(n_depth_raw)
-        norm_center = (pad_min[n_norm] + pad_max[n_norm]) / 2.0
-        
-        cmin, cmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
-        cmin[n_norm] = norm_center + n_shift - n_thick/2.0
-        cmax[n_norm] = norm_center + n_shift + n_thick/2.0
-        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
-        if params['notch_plane'] > 0:
-            cmin[n_plane], cmax[n_plane] = surf - n_depth, surf + m
-        else:
-            cmin[n_plane], cmax[n_plane] = surf - m, surf + n_depth
-        cut_vols.append((dim, make_box(cmin, cmax)))
-        
+    cut_vols = [(dim, make_box(lower, upper)) for lower, upper in fracture_regions]
     for cv in cut_vols:
         copies = occ.copy([(dim, v_fe)])
         out, _ = occ.intersect(copies, [cv])
@@ -437,41 +478,20 @@ else:
     notch_width = params.get('notch_width')
     n_thick = n_norm = n_plane = n_shift = n_depth = 0
     pc = [set(), set(), set()]
-    for i in range(3):
-        if md_min[i] > pad_min[i] + tol: pc[i].add(md_min[i])
-        if md_max[i] < pad_max[i] - tol: pc[i].add(md_max[i])
-    if params.get('full_elem_bridge', True):
+    for box_min, box_max, core_min, core_max in domain_boxes:
         for i in range(3):
-            if l_min[i] > pad_min[i] + tol: pc[i].add(l_min[i])
-            if l_max[i] < pad_max[i] - tol: pc[i].add(l_max[i])
+            if core_min[i] > pad_min[i] + tol: pc[i].add(core_min[i])
+            if core_max[i] < pad_max[i] - tol: pc[i].add(core_max[i])
+            if params.get('full_elem_bridge', True):
+                if box_min[i] > pad_min[i] + tol: pc[i].add(box_min[i])
+                if box_max[i] < pad_max[i] - tol: pc[i].add(box_max[i])
     for i in range(3):
         if part_min[i] > pad_min[i] + tol: pc[i].add(part_min[i])
         if part_max[i] < pad_max[i] - tol: pc[i].add(part_max[i])
-    for i in range(3):
-        if cut_w[i] is not None:
-            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
-            center = (pad_min[i] + pad_max[i]) / 2.0
-            p1, p2 = center + cs - cw/2.0, center + cs + cw/2.0
-            if p1 > pad_min[i] + tol: pc[i].add(p1)
-            if p2 < pad_max[i] - tol: pc[i].add(p2)
-    if notch_width is not None and (not is_2d or (params['notch_normal'] - 1) != dropped_axis):
-        n_thick = max(abs(notch_width), tol)
-        n_norm = params['notch_normal'] - 1
-        n_plane = abs(params['notch_plane']) - 1
-        n_shift = params.get('notch_shift') or 0.0
-        n_depth_raw = params.get('notch_depth')
-        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
-        if n_depth_raw is None:
-            md_center_plane = (l_min[n_plane] + l_max[n_plane]) / 2.0
-            n_depth = abs(surf - md_center_plane)
-        else:
-            n_depth = abs(n_depth_raw)
-        norm_center = (pad_min[n_norm] + pad_max[n_norm]) / 2.0
-        p1, p2 = norm_center + n_shift - n_thick/2.0, norm_center + n_shift + n_thick/2.0
-        if p1 > pad_min[n_norm] + tol: pc[n_norm].add(p1)
-        if p2 < pad_max[n_norm] - tol: pc[n_norm].add(p2)
-        dc = (pad_max[n_plane] - n_depth) if params['notch_plane'] > 0 else (pad_min[n_plane] + n_depth)
-        if dc > pad_min[n_plane] + tol and dc < pad_max[n_plane] - tol: pc[n_plane].add(dc)
+    for lower, upper in fracture_regions:
+        for i in range(3):
+            for coord in (lower[i], upper[i]):
+                if pad_min[i] + tol < coord < pad_max[i] - tol: pc[i].add(coord)
 
     # --- Inject Generic Boundary Constraints Partitions ---
     boundary_features = params.get('boundary_features',[])
@@ -663,55 +683,38 @@ for entity in gmsh.model.getEntities(dim):
         """Check if entity bounding box is fully within [rmin, rmax] (with tolerance)."""
         ebmin = list(map_3d(bmin_raw[0], bmin_raw[1])) if is_2d else bmin_raw
         ebmax = list(map_3d(bmax_raw[0], bmax_raw[1])) if is_2d else bmax_raw
-        return all(ebmin[i] >= rmin[i] - tol for i in range(3)) and \
-               all(ebmax[i] <= rmax[i] + tol for i in range(3))
+        return all(ebmin[i] >= rmin[i] - tol and ebmax[i] <= rmax[i] + tol for i in (kept_axes if is_2d else range(3)))
 
-    is_empty = False
-    for i in range(3):
-        if cut_w[i] is not None:
-            cw, cs = max(abs(cut_w[i]), tol), cut_s[i] or 0.0
-            center = (pad_min[i] + pad_max[i]) / 2.0
-            # Cut logic: check if entity is inside the cut box
-            cbmin, cbmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
-            cbmin[i], cbmax[i] = center + cs - cw/2.0, center + cs + cw/2.0
-            if is_contained(cbmin, cbmax): is_empty = True
-            
-    if notch_width is not None and not is_empty:
-        n_thick, n_shift = max(abs(notch_width), tol), params.get('notch_shift') or 0.0
-        n_norm = params['notch_normal'] - 1
-        n_plane = abs(params['notch_plane']) - 1
-        n_depth_raw = params.get('notch_depth')
-        n_depth = (pad_max[n_plane] - pad_min[n_plane])/2.0 if n_depth_raw is None else abs(n_depth_raw)
-        norm_center = (pad_min[n_norm] + pad_max[n_norm])/2.0
-        surf = pad_max[n_plane] if params['notch_plane'] > 0 else pad_min[n_plane]
-        
-        nbmin, nbmax = [pad_min[0]-m, pad_min[1]-m, pad_min[2]-m], [pad_max[0]+m, pad_max[1]+m, pad_max[2]+m]
-        nbmin[n_norm], nbmax[n_norm] = norm_center + n_shift - n_thick/2.0, norm_center + n_shift + n_thick/2.0
-        if params['notch_plane'] > 0:
-            nbmin[n_plane], nbmax[n_plane] = surf - n_depth, surf + m
-        else:
-            nbmin[n_plane], nbmax[n_plane] = surf - m, surf + n_depth
-        
-        if is_contained(nbmin, nbmax): is_empty = True
+    is_empty = any(is_contained(lower, upper) for lower, upper in fracture_regions)
 
     if is_empty: groups['EMPTY'].append(tag)
-    elif is_contained(md_min, md_max): groups['MD'].append(tag)
-    elif params.get('full_elem_bridge', True) and is_contained(l_min, l_max): 
-        groups['BD'].append(tag) 
-    elif is_contained(part_min, part_max): groups['FE'].append(tag)
-    elif is_contained(pad_min, pad_max): groups['PAD'].append(tag)
-    else: groups['EMPTY'].append(tag)
+    else:
+        md_hit = next((i for i, (_, _, cmin, cmax) in enumerate(domain_boxes) if is_contained(cmin, cmax)), None)
+        if md_hit is not None:
+            groups.setdefault(_md_label(md_hit), []).append(tag)
+        elif params.get('full_elem_bridge', True):
+            bd_hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if is_contained(bmin, bmax)), None)
+            if bd_hit is not None:
+                groups.setdefault(_bd_label(bd_hit), []).append(tag)
+            elif is_contained(part_min, part_max): groups['FE'].append(tag)
+            elif is_contained(pad_min, pad_max): groups['PAD'].append(tag)
+            else: groups['EMPTY'].append(tag)
+        elif is_contained(part_min, part_max): groups['FE'].append(tag)
+        elif is_contained(pad_min, pad_max): groups['PAD'].append(tag)
+        else: groups['EMPTY'].append(tag)
 # Merge BD into FE if bridge_cellset is not requested (must happen before PhysicalGroup creation)
-if not params.get('bridge_cellset') and groups['BD']:
-    groups['FE'].extend(groups['BD'])
-    groups['BD'] = []
+if not params.get('bridge_cellset'):
+    for _bk in _bd_keys():
+        if groups.get(_bk):
+            groups['FE'].extend(groups[_bk])
+            groups[_bk] = []
 
 for name, tags in groups.items():
     if not tags: continue
     if name == 'EMPTY' and not params.get('mesh_cutout_region'):
         print(f"  Removing EMPTY regions ({len(tags)} entities)")
         occ.remove([(dim, t) for t in tags], recursive=False)
-    elif name == 'MD' and not params.get('mesh_md_region'):
+    elif _is_md_group(name) and not params.get('mesh_md_region'):
         print(f"  Removing MD regions ({len(tags)} entities)")
         occ.remove([(dim, t) for t in tags], recursive=False)
     else:
@@ -721,9 +724,11 @@ occ.synchronize()
 
 if params.get('have_iface'):
     iface_tags = []
+    _md_all = [t for _k in _md_keys() for t in groups.get(_k, [])]
+    _bd_all = [t for _k in _bd_keys() for t in groups.get(_k, [])]
     for surf in gmsh.model.getEntities(dim-1):
         upward = gmsh.model.getAdjacencies(surf[0], surf[1])[0]
-        if any(v in groups['MD'] for v in upward) and any(v in groups['FE'] + groups['BD'] for v in upward):
+        if any(v in _md_all for v in upward) and any(v in groups['FE'] + _bd_all for v in upward):
             iface_tags.append(surf[1])
     if iface_tags:
         gmsh.model.addPhysicalGroup(dim-1, iface_tags, name="iface")  # pure nodeset
@@ -1005,49 +1010,38 @@ else:
     # freely decides element sizes in the thin BD shell. Explicitly setting the size
     # on every geometric point inside l_min/l_max forces the mesher to honor base_size
     # on these vertices, which propagates correctly into the BD interior elements.
-    cmin_mapped = map_2d(l_min) if is_2d else l_min
-    cmax_mapped = map_2d(l_max) if is_2d else l_max
-    fine_pts = gmsh.model.getEntitiesInBoundingBox(
-        min(cmin_mapped[0], cmax_mapped[0]) - tol,
-        min(cmin_mapped[1], cmax_mapped[1]) - tol,
-        min(cmin_mapped[2], cmax_mapped[2]) - tol,
-        max(cmin_mapped[0], cmax_mapped[0]) + tol,
-        max(cmin_mapped[1], cmax_mapped[1]) + tol,
-        max(cmin_mapped[2], cmax_mapped[2]) + tol,
-        dim=0)
-    if fine_pts:
-        gmsh.model.mesh.setSize(fine_pts, base_size)
-        print(f"  Pinned {len(fine_pts)} geometric points inside LAMMPS box to size={base_size}")
-
-    if coarsening != 1.0:
-        gmsh.model.mesh.field.add("Box", 1)
-        gmsh.model.mesh.field.setNumber(1, "VIn", base_size)
-        gmsh.model.mesh.field.setNumber(1, "VOut", base_size * coarsening)
-
-        gmsh.model.mesh.field.setNumber(1, "XMin", min(cmin_mapped[0], cmax_mapped[0]) - tol)
-        gmsh.model.mesh.field.setNumber(1, "XMax", max(cmin_mapped[0], cmax_mapped[0]) + tol)
-        gmsh.model.mesh.field.setNumber(1, "YMin", min(cmin_mapped[1], cmax_mapped[1]) - tol)
-        gmsh.model.mesh.field.setNumber(1, "YMax", max(cmin_mapped[1], cmax_mapped[1]) + tol)
-        gmsh.model.mesh.field.setNumber(1, "ZMin", min(cmin_mapped[2], cmax_mapped[2]) - tol)
-        gmsh.model.mesh.field.setNumber(1, "ZMax", max(cmin_mapped[2], cmax_mapped[2]) + tol)
-        
-        # Dynamically calculate transition thickness: use the SHORTEST distance from
-        # the fine box to any outer FE boundary. This ensures VOut is reached at the
-        # nearest boundary, and the mesh stays at full VOut beyond that distance toward
-        # farther boundaries — giving fast, uniform coarsening in all directions.
-        pad_min_mapped = map_2d(pad_min) if is_2d else pad_min
-        pad_max_mapped = map_2d(pad_max) if is_2d else pad_max
-        per_dir_thickness = [
-            max(pad_max_mapped[0] - cmax_mapped[0], cmin_mapped[0] - pad_min_mapped[0]),
-            max(pad_max_mapped[1] - cmax_mapped[1], cmin_mapped[1] - pad_min_mapped[1]),
-            max(pad_max_mapped[2] - cmax_mapped[2], cmin_mapped[2] - pad_min_mapped[2])]
-        # Filter out zero/tiny thicknesses (dropped axes in 2D, PBC directions)
-        positive_thicknesses = [t for t in per_dir_thickness if t > tol]
-        transition_thickness = min(positive_thicknesses) if positive_thicknesses else base_size * 2
-        
-        gmsh.model.mesh.field.setNumber(1, "Thickness", transition_thickness)
-        gmsh.model.mesh.field.setAsBackgroundMesh(1)
-        print(f"  Box field: VIn={base_size}, VOut={base_size*coarsening:.1f}, Thickness={transition_thickness:.1f}")
+    fields = []
+    for field_id, (box_min, box_max, _, _) in enumerate(domain_boxes, 1):
+        cmin_mapped = map_2d(box_min) if is_2d else box_min
+        cmax_mapped = map_2d(box_max) if is_2d else box_max
+        fine_pts = gmsh.model.getEntitiesInBoundingBox(
+            *(list(min(cmin_mapped[i], cmax_mapped[i]) - tol for i in range(3)) +
+              list(max(cmin_mapped[i], cmax_mapped[i]) + tol for i in range(3))), dim=0)
+        if fine_pts:
+            gmsh.model.mesh.setSize(fine_pts, base_size)
+            print(f"  Pinned {len(fine_pts)} geometric points inside MD domain {field_id}")
+        if coarsening != 1.0:
+            gmsh.model.mesh.field.add("Box", field_id)
+            gmsh.model.mesh.field.setNumber(field_id, "VIn", base_size)
+            gmsh.model.mesh.field.setNumber(field_id, "VOut", base_size * coarsening)
+            for i, axis in enumerate(('X', 'Y', 'Z')):
+                gmsh.model.mesh.field.setNumber(field_id, axis + "Min", min(cmin_mapped[i], cmax_mapped[i]) - tol)
+                gmsh.model.mesh.field.setNumber(field_id, axis + "Max", max(cmin_mapped[i], cmax_mapped[i]) + tol)
+            pad_lo = map_2d(pad_min) if is_2d else pad_min
+            pad_hi = map_2d(pad_max) if is_2d else pad_max
+            distances = [max(pad_hi[i] - cmax_mapped[i], cmin_mapped[i] - pad_lo[i]) for i in range(3)]
+            positive = [distance for distance in distances if distance > tol]
+            gmsh.model.mesh.field.setNumber(field_id, "Thickness", min(positive) if positive else base_size * 2)
+            fields.append(field_id)
+    if fields:
+        if len(fields) == 1:
+            gmsh.model.mesh.field.setAsBackgroundMesh(fields[0])
+        else:
+            combined_field = len(fields) + 1
+            gmsh.model.mesh.field.add("Min" if coarsening > 1 else "Max", combined_field)
+            gmsh.model.mesh.field.setNumbers(combined_field, "FieldsList", fields)
+            gmsh.model.mesh.field.setAsBackgroundMesh(combined_field)
+        print(f"  Mesh sizing uses {len(fields)} MD-domain fields")
 
 print("Generating Mesh...")
 # Robust generation: if transfinite volume is incompatible, reset and fall back to recombine-only for that volume
@@ -1179,15 +1173,15 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
     custom_names = [bf['name'] for bf in params.get('boundary_features', [])]
     custom_pattern = '|'.join(custom_names) if custom_names else ''
     if custom_pattern: custom_pattern = '|' + custom_pattern
-    valid_nset_patterns = r'^(FE|BD|MD|PAD|EMPTY|BOUN_.*|iface' + custom_pattern + r')$'
-    valid_elset_patterns = r'^(FE|BD|MD|PAD|EMPTY)$'
+    valid_nset_patterns = r'^(FE|BD\d*|MD\d*|PAD|EMPTY|BOUN_.*|iface' + custom_pattern + r')$'
+    valid_elset_patterns = r'^(FE|BD\d*|MD\d*|PAD|EMPTY)$'
     
     keep_nsets = {name: items for name, items in flat_nsets.items() if re.match(valid_nset_patterns, name) and items}
     keep_elsets = {name: items for name, items in flat_elsets.items() if re.match(valid_elset_patterns, name) and items}
 
     # CENTROID LOGIC for full_elem_bridge = False
     if not full_bridge and bridge_cellset and 'FE' in keep_elsets:
-        new_bd = set()
+        new_bd = {} if numbered_sets else set()
         new_fe = set()
         tol_c = 1e-5
         for e_id in keep_elsets['FE']:
@@ -1198,15 +1192,19 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
                 cy = sum(nodes[n][1] for n in valid) / len(valid)
                 cz = sum(nodes[n][2] for n in valid) / len(valid)
                 if is_2d: cx, cy, cz = map_3d(cx, cy)
-                if (l_min[0]-tol_c <= cx <= l_max[0]+tol_c and
-                    l_min[1]-tol_c <= cy <= l_max[1]+tol_c and
-                    l_min[2]-tol_c <= cz <= l_max[2]+tol_c):
-                    new_bd.add(e_id)
+                coords = [cx, cy, cz]
+                hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if all(bmin[j]-tol_c <= coords[j] <= bmax[j]+tol_c for j in (kept_axes if is_2d else range(3)))), None)
+                if hit is not None:
+                    if numbered_sets: new_bd.setdefault(hit, set()).add(e_id)
+                    else: new_bd.add(e_id)
                 else:
                     new_fe.add(e_id)
         
         keep_elsets['FE'] = new_fe
-        if new_bd:
+        if numbered_sets:
+            for hit, ids in new_bd.items():
+                keep_elsets.setdefault(_bd_label(hit), set()).update(ids)
+        elif new_bd:
             if 'BD' not in keep_elsets: keep_elsets['BD'] = set()
             keep_elsets['BD'].update(new_bd)
 
