@@ -104,6 +104,9 @@ def execute_fe_worker(json_file):
             fe_print("[FE] Starting Gmsh mesh creation...")
             r1 = subprocess.call([sys.executable, gmsh_script_abs, json_abs], cwd=output_dir)
         if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
+        mesh_out = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0] + '.inp'  # Abaqus can exit 0 after an internal error, so require the artifact
+        if not os.path.exists(mesh_out):
+            raise RuntimeError("Mesh creation produced no {} ; aborting before merging.".format(mesh_out))
 
         # --- Cleanup temporary Abaqus files ---
         if mesher in ('abaqus_gui', 'abaqus_nogui'):

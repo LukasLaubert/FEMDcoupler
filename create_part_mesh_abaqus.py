@@ -340,6 +340,24 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
             user_min_map[axis] = center[axis] - circular_burrito_radius
             user_max_map[axis] = center[axis] + circular_burrito_radius
 
+        worst_r, worst_idx = 0.0, 0
+        boxes_for_check = md_boxes if ('md_boxes' in globals() and md_boxes) else [lammps_original_box_bounds]
+        for index, b in enumerate(boxes_for_check):
+            corners = [()]
+            for axis in non_pbc_axes:
+                corners = [c + (v,) for c in corners for v in (b[axis+'lo'], b[axis+'hi'])]
+            for corner in corners:
+                sum_sq = 0.0
+                for k, ax in enumerate(non_pbc_axes):
+                    delta = corner[k] - center[ax]
+                    sum_sq += delta * delta
+                r = math.sqrt(sum_sq)
+                if r > worst_r:
+                    worst_r, worst_idx = r, index + 1
+        if worst_r > circular_burrito_radius + tol_calc:
+            print("CRITICAL WARNING: circular FE radius {:g} does not enclose MD domain {} (needs at least {:.3f} about the FE center); part of that domain and its bridge falls outside the FE part.".format(circular_burrito_radius, worst_idx, worst_r))
+
+
     physical_partition_coords = {'x': [], 'y': [], 'z': []}
 
     for i, axis in enumerate(['x', 'y', 'z']):
@@ -535,6 +553,7 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
                             physical_partition_coords[ax].append(c_val - w/2.0)
                             physical_partition_coords[ax].append(c_val + w/2.0)
 
+    plane_merge = max(10.0 * tol_calc, 0.005 * default_mesh_size)  # merge nearly coincident planes of neighbouring boxes to avoid sliver cells
     for axis in ['x', 'y', 'z']:
         coords_list = physical_partition_coords[axis]
         coords_list.sort()
@@ -542,6 +561,18 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
         for j_coord in range(1, len(coords_list)):
             if abs(coords_list[j_coord] - unique_coords_axis[-1]) > tol_calc:
                 unique_coords_axis.append(coords_list[j_coord])
+        if len(unique_coords_axis) > 2:
+            merged, group = [unique_coords_axis[0]], []
+            for coord in unique_coords_axis[1:-1]:
+                if group and coord - group[-1] > plane_merge:
+                    merged.append(sum(group) / len(group))
+                    group = []
+                group.append(coord)
+            if group: merged.append(sum(group) / len(group))
+            merged.append(unique_coords_axis[-1])
+            if len(merged) < len(unique_coords_axis):
+                print('  Snapped nearly coincident section planes on axis {} (tolerance {}).'.format(axis.upper(), plane_merge))
+            unique_coords_axis = merged
         physical_partition_coords[axis] = unique_coords_axis
         print("  {}-Dir Physical Partitions (incl. cut/notch/pad): {}".format(axis.upper(), ["{:.4f}".format(c) for c in unique_coords_axis]))
 
@@ -2000,19 +2031,32 @@ def run_meshing_process():
             have_padding, default_mesh_size, sectioning_param
         )
         if len(md_boxes) > 1 and sectioning_param != 'csg':
+            plane_merge = max(10.0 * tol, 0.005 * default_mesh_size)  # merge nearly coincident box faces of neighbouring domains to avoid sliver cells
             for axis in 'xyz':
                 extra = [box[axis+side] for box in md_cores + (md_boxes if full_elem_bridge else []) for side in ('lo', 'hi')]
-                physical_partition_coords[axis] = sorted(set(physical_partition_coords[axis] + [v for v in extra if overall_part_bounds[axis+'_min'] + tol < v < overall_part_bounds[axis+'_max'] - tol]))
+                coords = sorted(set(physical_partition_coords[axis] + [v for v in extra if overall_part_bounds[axis+'_min'] + tol < v < overall_part_bounds[axis+'_max'] - tol]))
+                merged, group = [], []
+                for coord in coords:
+                    if group and coord - group[-1] > plane_merge:
+                        merged.append(sum(group) / len(group))
+                        group = []
+                    group.append(coord)
+                if group: merged.append(sum(group) / len(group))
+                if len(merged) < len(coords):
+                    print('  Snapped nearly coincident section planes on axis {} (tolerance {}).'.format(axis.upper(), plane_merge))
+                physical_partition_coords[axis] = merged
+        print("  Final partition coordinates: " + "; ".join("{}: {}".format(axis.upper(), ["{:.4f}".format(c) for c in physical_partition_coords[axis]]) for axis in 'xyz'))
         myPart = create_partitioned_part(myModel, part_name, overall_part_bounds, physical_partition_coords, tol, lammps_box_orig, md_interface_bounds)
 
+        set_tol = max(tol, 10.0 * tol, 0.005 * default_mesh_size)  # merged section planes may sit just outside a box
         if myPart:
-            create_part_geometry_sets(myPart, md_interface_bounds, physical_partition_coords, tol, bridge_cellset, lammps_box_orig, overall_part_bounds, cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth, have_padding, boun_set_bounds)
-            create_part_outer_boundary_sets(myPart, overall_part_bounds, boun_set_bounds, tol)
+            create_part_geometry_sets(myPart, md_interface_bounds, physical_partition_coords, set_tol, bridge_cellset, lammps_box_orig, overall_part_bounds, cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth, have_padding, boun_set_bounds)
+            create_part_outer_boundary_sets(myPart, overall_part_bounds, boun_set_bounds, set_tol)
             if params.get('boundary_features'):
-                create_custom_boundary_sets(myPart, params['boundary_features'], overall_part_bounds, boun_set_bounds, tol)
+                create_custom_boundary_sets(myPart, params['boundary_features'], overall_part_bounds, boun_set_bounds, set_tol)
 
             if bridge_cellset:
-                create_bd_geometry_set(myPart, lammps_box_orig, tol)
+                create_bd_geometry_set(myPart, lammps_box_orig, set_tol)
 
             assign_mesh_controls_and_generate(myPart, default_mesh_size, bridge_cellset, mesh_md_region, mesh_cutout_region, mesh_coarsening_factor, md_interface_bounds, bridge_thickness, tol, lammps_box_orig)
 

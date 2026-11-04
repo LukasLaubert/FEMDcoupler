@@ -197,6 +197,28 @@ for box in domain_bounds:
     core_max = [box_max[i] - bt if u_max[i] is not None else box_max[i] for i in range(3)]
     domain_boxes.append((box_min, box_max, core_min, core_max))
 
+face_merge = max(10.0 * tol, 0.005 * params['default_mesh_size'])  # align nearly equal domain faces outward so CSG does not cut sliver slabs
+for i in range(3):
+    for side in ('lo', 'hi'):
+        vals = sorted({box[1 if side == 'hi' else 0][i] for box in domain_boxes})
+        groups, group = [], []
+        for v in vals:
+            if group and v - group[-1] > face_merge:
+                groups.append(group)
+                group = []
+            group.append(v)
+        if group: groups.append(group)
+        remap = {}
+        for g in groups:
+            for v in g: remap[v] = g[-1] if side == 'hi' else g[0]
+        for box in domain_boxes:
+            face = box[1 if side == 'hi' else 0]
+            face[i] = remap[face[i]]
+for k, (box_min, box_max, _, _) in enumerate(domain_boxes):
+    domain_boxes[k] = (box_min, box_max,
+                       [box_min[i] + bt if u_min[i] is not None else box_min[i] for i in range(3)],
+                       [box_max[i] - bt if u_max[i] is not None else box_max[i] for i in range(3)])
+
 # Numbered MD/BD set names (MD1/BD1, MD2/BD2, ...) when several MD systems share one setup
 numbered_sets = len(domain_boxes) > 1
 def _md_label(i): return 'MD{}'.format(i + 1) if numbered_sets else 'MD'
@@ -247,6 +269,21 @@ def rotate_burrito_local_geometry():
     else:
         occ.rotate(all_entities, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, math.pi / 2.0)
     occ.synchronize()
+
+if burrito_radius:
+    _, cross_axes = burrito_cross_axes()
+    center_cross = [mean_center[a] for a in cross_axes]
+    worst, worst_dom = 0.0, 0
+    for index, (box_min, box_max, _, _) in enumerate(domain_boxes):
+        corners = [()]
+        for a in cross_axes:
+            corners = [c + (v,) for c in corners for v in (box_min[a], box_max[a])]
+        for corner in corners:
+            r = math.sqrt(sum((corner[k] - center_cross[k]) ** 2 for k in range(len(cross_axes))))
+            if r > worst:
+                worst, worst_dom = r, index + 1
+    if worst > burrito_radius + tol:
+        print('CRITICAL WARNING: circular FE radius {:g} does not enclose MD domain {} (needs at least {:.3f} about the FE center); part of that domain and its bridge falls outside the FE part.'.format(burrito_radius, worst_dom, worst))
 
 # ==============================================================================
 # OpenCASCADE Geometry
@@ -313,6 +350,7 @@ else:
     else:
         v_fe = make_box(pad_min, pad_max)
 
+plane_merge = tol
 if sectioning == 'csg':
     print("  Using Localized CSG Sectioning (no infinite datum planes).")
     cut_w, cut_s = params.get('cut_width', [None]*3), params.get('cut_shift', [None]*3)
@@ -493,6 +531,21 @@ else:
             for coord in (lower[i], upper[i]):
                 if pad_min[i] + tol < coord < pad_max[i] - tol: pc[i].add(coord)
 
+    plane_merge = max(tol * 10.0, 0.05 * params['default_mesh_size'])  # merge nearly coincident planes of neighbouring boxes to avoid slivers
+    for i in range(3):
+        fixed = {c for lower, upper in fracture_regions for c in (lower[i], upper[i])}
+        coords = sorted(pc[i] - fixed)
+        merged, group = [], []
+        for c in coords:
+            if group and c - group[-1] > plane_merge:
+                merged.append(sum(group) / len(group))
+                group = []
+            group.append(c)
+        if group: merged.append(sum(group) / len(group))
+        pc[i] = set(merged) | (pc[i] & fixed)
+        if len(pc[i]) < len(coords) + len(pc[i] & fixed):
+            print('  Snapped nearly coincident section planes on axis {} (tolerance {}).'.format('xyz'[i], plane_merge))
+
     # --- Inject Generic Boundary Constraints Partitions ---
     boundary_features = params.get('boundary_features',[])
     local_boundary_entities = []
@@ -672,6 +725,7 @@ else:
 # ==============================================================================
 print("Classifying resulting volumes into Physical Groups...")
 groups = {'FE': [], 'BD': [], 'MD':[], 'PAD':[], 'EMPTY':[]}
+cls_tol = max(tol, plane_merge)  # merged section planes may sit just outside a box
 
 for entity in gmsh.model.getEntities(dim):
     tag = entity[1]
@@ -679,21 +733,22 @@ for entity in gmsh.model.getEntities(dim):
     bb = gmsh.model.getBoundingBox(dim, tag)
     bmin_raw, bmax_raw = [bb[0], bb[1], bb[2]], [bb[3], bb[4], bb[5]]
 
-    def is_contained(rmin, rmax):
+    def is_contained(rmin, rmax, pad=None):
         """Check if entity bounding box is fully within [rmin, rmax] (with tolerance)."""
+        pad = tol if pad is None else pad
         ebmin = list(map_3d(bmin_raw[0], bmin_raw[1])) if is_2d else bmin_raw
         ebmax = list(map_3d(bmax_raw[0], bmax_raw[1])) if is_2d else bmax_raw
-        return all(ebmin[i] >= rmin[i] - tol and ebmax[i] <= rmax[i] + tol for i in (kept_axes if is_2d else range(3)))
+        return all(ebmin[i] >= rmin[i] - pad and ebmax[i] <= rmax[i] + pad for i in (kept_axes if is_2d else range(3)))
 
     is_empty = any(is_contained(lower, upper) for lower, upper in fracture_regions)
 
     if is_empty: groups['EMPTY'].append(tag)
     else:
-        md_hit = next((i for i, (_, _, cmin, cmax) in enumerate(domain_boxes) if is_contained(cmin, cmax)), None)
+        md_hit = next((i for i, (_, _, cmin, cmax) in enumerate(domain_boxes) if is_contained(cmin, cmax, cls_tol)), None)
         if md_hit is not None:
             groups.setdefault(_md_label(md_hit), []).append(tag)
         elif params.get('full_elem_bridge', True):
-            bd_hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if is_contained(bmin, bmax)), None)
+            bd_hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if is_contained(bmin, bmax, cls_tol)), None)
             if bd_hit is not None:
                 groups.setdefault(_bd_label(bd_hit), []).append(tag)
             elif is_contained(part_min, part_max): groups['FE'].append(tag)
@@ -916,16 +971,17 @@ print("\nConfiguring Mesh Sizing and Fields...")
 mesh_size = params['default_mesh_size']
 coarsening = params.get('mesh_coarsening_factor') or 1.0
 is_hex = (fe_element_shape == 'hex')
+if coarsening != 1.0 and is_hex and not is_2d:
+    print('  NOTE: mesh_coarsening_factor={} does not change mapped 3D hex blocks (uniform size {}); only unstructured parts of the mesh use the coarser size.'.format(coarsening, mesh_size))
 
 gmsh.option.setNumber("Mesh.SaveGroupsOfNodes", 1)
 
-if is_hex and not burrito_structured_3d:
+if is_hex and not burrito_structured_3d and not (burrito_radius and is_2d):
     # === STRUCTURED TRANSFINITE MESHING (like Abaqus structured hex) ===
     print(f"  Structured hex mesh (size={mesh_size})")
 
-    # Set transfinite divisions on STRAIGHT curves only:
-    # bbox_diagonal == occ arc length → straight; arc > diagonal → curved, skip
-    n_transfinite, n_curved = 0, 0
+    n_transfinite, n_curved = 0, 0  # transfinite only STRAIGHT curves: bbox diagonal == arc length, curved edges are skipped
+    curve_div = {}
     for curve in gmsh.model.getEntities(1):
         tag = curve[1]
         try:
@@ -935,14 +991,44 @@ if is_hex and not burrito_structured_3d:
                 arc_len = gmsh.model.occ.getMass(1, tag)
             except:
                 arc_len = bbox_len  # fallback: assume straight
-            if arc_len > bbox_len * 1.001 + 1e-8:  # curved edge
+            _curved = arc_len > bbox_len * 1.001 + 1e-8  # curved edge
+            if _curved:
                 n_curved += 1
                 continue
             length = bbox_len
-            n_div = max(1, round(length / mesh_size))
-            gmsh.model.mesh.setTransfiniteCurve(tag, n_div + 1)
+            if coarsening != 1.0 and is_2d:
+                _mid = [(bb[0] + bb[3]) / 2.0, (bb[1] + bb[4]) / 2.0, (bb[2] + bb[5]) / 2.0]
+                _near = False
+                for _bmin, _bmax, _cmin, _cmax in domain_boxes:
+                    _amin = map_2d(_bmin)
+                    _amax = map_2d(_bmax)
+                    _pad = bt * 2.0 + tol
+                    if all(min(_amin[_a], _amax[_a]) - _pad <= _mid[_a] <= max(_amin[_a], _amax[_a]) + _pad for _a in range(3)):
+                        _near = True
+                        break
+                _size = mesh_size if _near else mesh_size * coarsening
+            else:
+                _size = mesh_size
+            n_div = max(1, round(length / _size))
+            curve_div[tag] = n_div
             n_transfinite += 1
         except: pass
+    if coarsening != 1.0 and is_2d:
+        for _pass in range(3):  # equal divisions on opposite patch sides keep transition cells parallelogram-like
+            changed = False
+            for surf in gmsh.model.getEntities(2):
+                edges = [abs(e[1]) for e in gmsh.model.getBoundary([(2, surf[1])], combined=False, oriented=False)]
+                if len(edges) != 4 or any(e not in curve_div for e in edges):
+                    continue
+                for a, b in ((0, 2), (1, 3)):
+                    n_max = max(curve_div[edges[a]], curve_div[edges[b]])
+                    if curve_div[edges[a]] != n_max or curve_div[edges[b]] != n_max:
+                        curve_div[edges[a]] = curve_div[edges[b]] = n_max
+                        changed = True
+            if not changed:
+                break
+    for tag, n_div in curve_div.items():
+        gmsh.model.mesh.setTransfiniteCurve(tag, n_div + 1)
     print(f"    Transfinite curves: {n_transfinite} (skipped {n_curved} curved)")
 
     # Set transfinite on surfaces with exactly 3 or 4 edges
@@ -980,14 +1066,24 @@ if is_hex and not burrito_structured_3d:
         print(f"    Transfinite volumes: {n_tvol} (skipped {n_vskip})")
 
 else:
-    # === UNSTRUCTURED TET MESHING OR PURE-HEX SUBDIVISION ===
-    if is_hex and burrito_structured_3d:
+    # === UNSTRUCTURED TET MESHING, PURE-HEX SUBDIVISION OR QUAD RECOMBINE ===
+    if is_hex and is_2d and burrito_radius:
+        print(f"  Unstructured recombined quad mesh (size={mesh_size})")
+        base_size = mesh_size
+        gmsh.option.setNumber("Mesh.Algorithm", 6)  # Frontal-Delaunay gives regular quads after blossom recombine
+        gmsh.option.setNumber("Mesh.RecombineAll", 1)
+        gmsh.option.setNumber("Mesh.RecombinationAlgorithm", 1)  # blossom; full-quad (3) fails on the fragmented disk
+        gmsh.option.setNumber("Mesh.Optimize", 1)
+        gmsh.option.setNumber("Mesh.Smoothing", 10)
+    elif is_hex and burrito_structured_3d:
         print(f"  Unstructured pure-hex mesh via subdivision (target size={mesh_size})")
         # Subdivision divides each edge in half, so we double the base unstructured mesh size
         base_size = mesh_size * 2.0
         gmsh.option.setNumber("Mesh.Algorithm", 1)   # MeshAdapt
         gmsh.option.setNumber("Mesh.Algorithm3D", 1) # Delaunay (more robust for thin fragments)
         gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 2) # All Hexahedra
+        print("  NOTE: 3D circular pure-hex subdivision follows the underlying tet mesh, so quality stays below a mapped hex grid (typical min scaled Jacobian 0.09-0.14).")
+        print("  QUALITY WARNING: for a high-quality mesh of a 3D circular burrito use fe_element_shape='tet'; distorted hexes are kept for compatibility.")
     else:
         print(f"  Unstructured tet mesh (size={mesh_size})")
         base_size = mesh_size
@@ -997,20 +1093,14 @@ else:
         gmsh.option.setNumber("Mesh.OptimizeNetgen", 1)   
         gmsh.option.setNumber("Mesh.Smoothing", 10)       
     
-    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 1 if (is_hex and is_2d and burrito_radius) else 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
     # Always enforce size via MeshSizeMin/Max — setSize alone is ignored when FromPoints=0
     gmsh.option.setNumber("Mesh.MeshSizeMin", base_size)
     gmsh.option.setNumber("Mesh.MeshSizeMax", base_size if coarsening == 1.0 else base_size * coarsening)
 
-    # --- Enforce fine mesh on all CSG partition vertices inside the LAMMPS box ---
-    # CSG fragmentation creates geometric points at partition boundaries. With
-    # MeshSizeFromPoints=0, these vertices carry no size constraint, so the mesher
-    # freely decides element sizes in the thin BD shell. Explicitly setting the size
-    # on every geometric point inside l_min/l_max forces the mesher to honor base_size
-    # on these vertices, which propagates correctly into the BD interior elements.
-    fields = []
+    fields = []  # pin geometric points inside the MD box so the thin BD shell keeps base_size (MeshSizeFromPoints=0 otherwise ignores them)
     for field_id, (box_min, box_max, _, _) in enumerate(domain_boxes, 1):
         cmin_mapped = map_2d(box_min) if is_2d else box_min
         cmax_mapped = map_2d(box_max) if is_2d else box_max
@@ -1058,6 +1148,9 @@ except Exception as _e:
         gmsh.model.mesh.generate(dim)
     else:
         raise
+_et, _eg, _ = gmsh.model.mesh.getElements()
+if sum(len(_t) for _t in _eg) == 0:
+    raise RuntimeError('Gmsh generated an empty mesh (no elements); aborting instead of writing an empty .inp.')
 print(f"  Generated {len(gmsh.model.mesh.getNodes()[0])} nodes")
 
 gmsh.option.setNumber("Mesh.MshFileVersion", 2.2) 
