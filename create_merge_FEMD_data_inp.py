@@ -381,6 +381,13 @@ def _create_fe_atom_line(id, type_id, coords, style_info, template_parts):
     
     return " ".join(parts)
 
+def _write_json_atomic(path, data):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=4)
+    os.replace(tmp, path)
+
+
 def _write_modified_lammps_file(output_filepath, data, new_atoms, new_bonds, new_velocities, new_atom_type, new_bond_type):
     with open(output_filepath, "w") as f:
         f.write(data.initial_comment + "\n\n")
@@ -445,7 +452,14 @@ def run_femd_merger():
 
             output_base = os.path.splitext(params['output_file'])[0]
             domains = params.get('md_domains') or []
-            data_paths = [output_base + '_md{}.data'.format(i) for i in range(1, len(domains)+1)] if domains else [output_base + '.data']
+            # The group file provides this run's bounds; the saved config gets them after merge
+            group_file = output_base + '_domains.json'
+            if domains and os.path.exists(group_file):
+                with open(group_file, 'r') as gf:
+                    geometry = json.load(gf)
+                params['md_domain_bounds'] = geometry.get('md_domain_bounds', [])
+                params['md_fracture_domains'] = geometry.get('md_domains', [])
+            data_paths = [output_base + '{}.data'.format(i) for i in range(1, len(domains)+1)] if domains else [output_base + '.data']
             datafile_path = data_paths[0]
             inpfile_path = output_base + '.inp'
 
@@ -615,6 +629,18 @@ def run_femd_merger():
         print("  - Added {} bonds (type {})".format(len(new_bonds), fe_bond_type))
         print("Output written to: {}".format(output_path))
 
+        # Fold the derived bounds into the saved config, then retire the transient barrier
+        if domains and params.get('md_domain_bounds'):
+            config_path = os.path.abspath(sys.argv[1])
+            with open(config_path, 'r') as cf:
+                final_config = json.load(cf)
+            final_config['md_domain_bounds'] = params['md_domain_bounds']
+            final_config['md_fracture_domains'] = params.get('md_fracture_domains') or params.get('md_domains', [])
+            _write_json_atomic(config_path, final_config)
+            if os.path.exists(group_file):
+                try: os.remove(group_file)
+                except OSError: pass
+
     except Exception as e:
         print("\nERROR: FE/MD Merging Process failed.")
         print("Reason: {}".format(e))
@@ -689,20 +715,24 @@ if __name__ == "__main__":
                 if params_final.get('generate_logs', False):
                     files_to_move.append(output_base + "_genFE.log")
                     files_to_move.append(output_base + "_genMD.log")
-                files_to_move.append(output_base + "_domains.json")
                 files_to_move.append(output_base + "_failed.txt")
                 for index, _ in enumerate(params_final.get('md_domains', []), 1):
-                    domain_base = output_base + '_md{}'.format(index)
-                    for suffix in ('.json', '_bounds.json', '_genMD.log', '_0bounTrunOnly.data', '_1bounTrunPreMin.data', '_2bounTrunEquil.data', '_3bounTrunPostMin.data', '_preprocess.in'):
+                    domain_base = output_base + str(index)
+                    for suffix in ('_genMD.log', '_0bounTrunOnly.data', '_1bounTrunPreMin.data', '_2bounTrunEquil.data', '_3bounTrunPostMin.data', '_preprocess.in'):
                         files_to_move.append(domain_base + suffix)
 
                 for fpath in files_to_move:
                     if fpath and os.path.exists(fpath):
+                        destination = os.path.join(setup_dir, os.path.basename(fpath))
+                        if os.path.abspath(fpath) == os.path.abspath(destination):
+                            continue
                         moved = False
                         last_error = None
                         for attempt in range(10):
                             try:
-                                shutil.move(fpath, os.path.join(setup_dir, os.path.basename(fpath)))
+                                if os.path.exists(destination):
+                                    os.remove(destination)
+                                shutil.move(fpath, destination)
                                 moved = True
                                 break
                             except Exception as e:

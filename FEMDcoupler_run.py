@@ -7,6 +7,14 @@ import time
 import shutil
 import importlib.util
 
+def _write_json_atomic(path, data):
+    """Write JSON through a sibling temp file so readers never see a partial file."""
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=4)
+    os.replace(tmp, path)
+
+
 def execute_fe_worker(json_file):
     with open(json_file, 'r') as f:
         params = json.load(f)
@@ -52,13 +60,7 @@ def execute_fe_worker(json_file):
                     with open(fail_file) as ff: err = ff.read()
                     raise RuntimeError("MD processing failed: " + err)
                 time.sleep(1)
-            with open(group_file) as f:
-                geometry = json.load(f)
-            params['md_domain_bounds'] = geometry['md_domain_bounds']
-            params['md_fracture_domains'] = geometry['md_domains']
-            params['lammps_file'] = params['output_file'] + '_md1.data'
-            with open(json_abs, 'w') as f:
-                json.dump(params, f, indent=4)
+            # The mesher and merger read the runtime barrier, not the input config
         exec_mode = params.get('lammps_execution_mode', 'local').lower()
         min_param = params.get('lammps_minimization', False)
         do_pre  = min_param in (True, 'pre', 'dual')
@@ -155,12 +157,18 @@ def run_md_domains(json_file):
     """Run independent MD workers and package their cluster jobs together."""
     with open(json_file) as f:
         params = json.load(f)
+    # Ignore bounds left by a previous run; this run recomputes them
+    if params.get('md_domains'):
+        for key in ('md_domain_bounds', 'md_fracture_domains', 'md_group_file'):
+            params.pop(key, None)
+        _write_json_atomic(os.path.abspath(json_file), params)
     base = os.path.splitext(os.path.abspath(params['output_file']))[0]
     cluster_dir = base + '.cluster'
     group_file = base + '_domains.json'
     fail_file = base + '_failed.txt'
-    bounds_files = ['{}_md{}_bounds.json'.format(base, i) for i in range(1, len(params['md_domains']) + 1)]
-    for f in bounds_files + [group_file, fail_file]:
+    bounds_files = ['{}{}_bounds.json'.format(base, i) for i in range(1, len(params['md_domains']) + 1)]
+    stale_files = bounds_files + [f + '.tmp' for f in bounds_files] + [group_file + '.tmp', group_file, fail_file]
+    for f in stale_files:
         if os.path.exists(f):
             try: os.remove(f)
             except OSError: pass
@@ -169,23 +177,18 @@ def run_md_domains(json_file):
     for index, domain in enumerate(params['md_domains'], 1):
         mode = str(domain.get('lammps_execution_mode', 'local')).lower()
         if mode in ('slurm', 'cluster') and (domain.get('lammps_minimization') or domain.get('lammps_equilibration')):
-            sub = os.path.basename('{}_md{}'.format(base, index))
+            sub = os.path.basename('{}{}'.format(base, index))
             if os.path.exists(os.path.join(cluster_dir, sub)):
                 raise RuntimeError('Cluster job folder already exists: {}. Choose a new output name to avoid reusing old results.'.format(os.path.join(cluster_dir, sub)))
     for index, domain in enumerate(params['md_domains'], 1):
-        name = '{}_md{}'.format(base, index)
-        domain = dict(domain, output_file=name, extra_setup_folder=False, md_group_file=group_file)
-        domain.pop('md_domains', None)
+        name = '{}{}'.format(base, index)
         mode = str(domain.get('lammps_execution_mode', 'local')).lower()
         needs_preprocessing = bool(domain.get('lammps_minimization') or domain.get('lammps_equilibration'))
         if mode in ('slurm', 'cluster') and needs_preprocessing:
-            domain['lammps_cluster_dir'] = cluster_dir
             sub = os.path.basename(name)
             jobs.append((sub, sub + '.job', sub + '_preprocess.in'))
-        filename = name + '.json'
-        with open(filename, 'w') as f:
-            json.dump(domain, f, indent=4)
-        workers.append(subprocess.Popen([sys.executable, script, filename]))
+        # Workers select their domain from the shared config
+        workers.append(subprocess.Popen([sys.executable, script, json_file, str(index)]))
     try:
         if jobs:
             while not all(os.path.isfile(os.path.join(cluster_dir, sub, '.ready')) for sub, _, _ in jobs):
@@ -214,6 +217,10 @@ def run_md_domains(json_file):
         with open(group_file + '.tmp', 'w') as f:
             json.dump(geometry, f, indent=4)
         os.replace(group_file + '.tmp', group_file)
+        # The group file is the barrier; release the per-domain handshake files
+        for path in bounds_files:
+            try: os.remove(path)
+            except OSError: pass
         while any(worker.poll() is None for worker in workers):
             if any(worker.poll() not in (None, 0) for worker in workers):
                 raise RuntimeError('An MD domain worker failed.')

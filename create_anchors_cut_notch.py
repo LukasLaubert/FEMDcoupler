@@ -20,8 +20,27 @@ if not config_filename.endswith('.json'):
 
 with open(config_filename, 'r') as f:
     params = json.load(f)
+
+# A multi-domain run keeps one config per system. The runner passes the domain
+# index as a second argument; select that domain without writing a per-domain JSON.
+domain_index = None
+if len(sys.argv) > 2:
+    try:
+        domain_index = int(sys.argv[2])
+    except ValueError:
+        raise ValueError("Domain index must be an integer, got {!r}.".format(sys.argv[2]))
 if params.get('md_domains'):
-    raise RuntimeError('Multi-domain generation is not yet implemented; refusing to process only one MD domain.')
+    if domain_index is None:
+        raise RuntimeError('A multi-domain config needs a domain index: python create_anchors_cut_notch.py <config.json> <index>')
+    domains = params['md_domains']
+    if not 1 <= domain_index <= len(domains):
+        raise ValueError('Domain index {} out of range (1..{}).'.format(domain_index, len(domains)))
+    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+    params = dict(domains[domain_index - 1])
+    params['output_file'] = '{}{}'.format(base, domain_index)
+    params['extra_setup_folder'] = False
+    params['md_group_file'] = base + '_domains.json'
+    params.pop('md_domains', None)
 
 fe_min_raw = params.get('fe_min_coords', params.get('domain_min_coords', [None, None, None]))
 fe_max_raw = params.get('fe_max_coords', params.get('domain_max_coords', [None, None, None]))
