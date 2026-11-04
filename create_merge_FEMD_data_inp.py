@@ -150,8 +150,42 @@ def _parse_lammps_data(filepath):
                 data.other_sections[current_section_name].append(ln)
     return data
 
-def _combine_md_for_visualization(paths, sources):
+PREVIEW_TYPE_MODES = ('unique', 'anchor_unique', 'joint')
+
+
+def _charge_signature(data):
+    """Distinct charges per source type, used to keep joint preview types physically distinct."""
+    style = data.atom_style_info
+    if style is None or style.q_idx is None:
+        return {}
+    charges = {}
+    for atom in data.atoms:
+        if 'q' in atom:
+            charges.setdefault(atom['type'], set()).add(round(float(atom['q']), 4))
+    return {old_type: tuple(sorted(values)) for old_type, values in charges.items()}
+
+
+def _is_anchor_mass(mass, anchor_mass):
+    return abs(mass - anchor_mass) <= 1e-6 * max(abs(anchor_mass), abs(mass))
+
+
+def _preview_type_key(mode, source, domain_index, old_type, mass, is_generated, is_anchor, charge_sig, original_old_count):
+    """Type identity in the joint preview file, per merged_visualization_types."""
+    if mode == 'unique':
+        return (source, old_type, mass, domain_index if is_generated else None)
+    if mode == 'anchor_unique':
+        return ('anchor', domain_index) if is_anchor else (old_type, mass)
+    if is_generated:
+        return ('generated', old_type - original_old_count, mass, charge_sig)
+    return ('original', mass, charge_sig)
+
+
+def _combine_md_for_visualization(paths, sources, types_mode='joint', anchor_mass=1.0e-50):
     """Combine supported, matching MD layouts without asserting potential compatibility."""
+    if types_mode not in PREVIEW_TYPE_MODES:
+        raise ValueError('merged_visualization_types={!r} is invalid; use one of {}.'.format(
+            types_mode, ', '.join(PREVIEW_TYPE_MODES)))
+    print("Merged preview atom types: '{}'".format(types_mode))
     datasets = [_parse_lammps_data(path) for path in paths]
     if not datasets or len(datasets) != len(sources):
         raise ValueError('Expected one source filename per prepared MD domain.')
@@ -179,6 +213,7 @@ def _combine_md_for_visualization(paths, sources):
     for domain_index, (data, source) in enumerate(zip(datasets, sources)):
         source = os.path.normcase(os.path.abspath(source))
         masses = {int(m[0]): m[1] for m in data.masses}
+        charge_sigs = _charge_signature(data) if types_mode == 'joint' else {}
         atom_ids, molecule_ids = {}, {}
         velocities = {v[0]: v[1:] for v in data.velocities}
         info = data.atom_style_info
@@ -186,7 +221,12 @@ def _combine_md_for_visualization(paths, sources):
             old_id, old_type = atom['id'], atom['type']
             if old_id in atom_ids or old_type not in masses:
                 raise ValueError('Duplicate atom ID or missing mass in MD domain.')
-            key = (source, old_type, float(masses[old_type]), None if old_type <= original_types[source] else domain_index)
+            mass = float(masses[old_type])
+            key = _preview_type_key(types_mode, source, domain_index, old_type, mass,
+                                    old_type > original_types[source],
+                                    _is_anchor_mass(mass, anchor_mass),
+                                    charge_sigs.get(old_type),
+                                    original_types[source])
             if key not in type_map:
                 type_map[key] = len(type_map) + 1
                 mass_map[type_map[key]] = masses[old_type]
@@ -436,6 +476,10 @@ def run_femd_merger():
     try:
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
+            preview_mode = str(params.get('merged_visualization_types', 'joint'))
+            if preview_mode not in PREVIEW_TYPE_MODES:
+                raise ValueError('merged_visualization_types={!r} is invalid; use one of {}.'.format(
+                    preview_mode, ', '.join(PREVIEW_TYPE_MODES)))
             if 'fe_min_coords' not in params and 'domain_min_coords' in params:
                 params['fe_min_coords'] = params['domain_min_coords']
             if 'fe_max_coords' not in params and 'domain_max_coords' in params:
@@ -547,7 +591,10 @@ def run_femd_merger():
 
         if domains:
             try:
-                lammps_data = _combine_md_for_visualization(data_paths, [d['lammps_file'] for d in domains])
+                lammps_data = _combine_md_for_visualization(
+                    data_paths, [d['lammps_file'] for d in domains],
+                    str(params.get('merged_visualization_types', 'joint')),
+                    float(params.get('ANCHOR_ATOM_MASS_VAL', 1.0e-50)))
             except ValueError as e:
                 print('WARNING: Joint visualization skipped: {}'.format(e))
                 return

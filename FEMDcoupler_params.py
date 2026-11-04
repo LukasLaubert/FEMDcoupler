@@ -8,41 +8,42 @@ class ParamConfig:
     # BD: Bridging Domain      -> The transition/overlap region between FE and MD
     
     # --- PATH & FILE HANDLING ----
-    md_input_mode = None            # None: one input; "multi_setup": separate setups; "multi_domain": one setup with multiple domains; "combined": multiple setups with multiple domains
+    md_input_mode = None                   # None: one input; "multi_setup": separate setups; "multi_domain": one setup with multiple domains; "combined": multiple setups with multiple domains
     lammps_file = "../equilSystems/silica_quench026_100x100x50_5.data"  # specify a file name with (optional) a path; if "None" (without ""), uses first file with ".data" extension in current path. Also supports lists ["sys1.data", "sys2.data"] or wildcards "sys*.data" for parallel execution of multiple data files.
     output_file = "../silica_burrito/silica_q026_100x100x50_bur1"  # file name of the output files excluding file extension with (optional) output path. Also supports lists ["out1", "out2"] (if using a wildcard for inputs, provide a list of output names with the matching total count).
-    generate_logs = True            # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
-    extra_setup_folder = True       # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
-    mesher = "gmsh"         # meshing backend: "gmsh" (Gmsh/OpenCASCADE), "abaqus_gui" (Abaqus CAE with GUI), or "abaqus_nogui" (Abaqus CAE headless)
+    generate_logs = True                   # if True, creates separate log files for FE and MD generation (<output_file>_genFE.log and <output_file>_genMD.log)
+    extra_setup_folder = True              # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
+    merged_visualization_types = "joint"   # atom types in the merged preview file: "unique" keeps every domain's types separate, "anchor_unique" shares identical types across domains but keeps anchor types per domain, "joint" shares matching original types and matching generated retypes across domains without merging generated retypes into original types
+    mesher = "gmsh"                        # meshing backend: "gmsh" (Gmsh/OpenCASCADE), "abaqus_gui" (Abaqus CAE with GUI), or "abaqus_nogui" (Abaqus CAE headless)
 
     # --- FE GEOMETRY PARAMETERS ---
-    fe_dimensionality = "2d"       # "3d" (default) or "2d"; in 2D mode, the axis with None/False bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
+    fe_dimensionality = "2d"            # "3d" (default) or "2d"; in 2D mode, the axis with None/False bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
     # (a) Rectangular FE systam: set 'circular_burrito_radius = None' below to use
     fe_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
-    fe_max_coords = [115, 460, None]  # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
+    fe_max_coords = [115, 460, None]    # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
     # (b) Circular FE system
-    circular_burrito_radius = None  # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
-    pbc_direction = 2  # direction of periodic boundary conditions; 1: x, 2: y, 3: z
+    circular_burrito_radius = None      # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
+    pbc_direction = 2                   # direction of periodic boundary conditions; 1: x, 2: y, 3: z
 
     # --- FE REGION & PARTITION PARAMETERS ---
-    fe_element_shape = "quad"       # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))
-    sectioning = "datum"           # "datum" (default grid slicing for hex compatibility) or "CSG" (Constructive Solid Geometry for perfectly localized domain boundaries, recommended for tet meshes)
-    bridge_thickness = 12  # FE extends this much into MD box, creating the BD
-    default_mesh_size = 10  # default mesh size, which is automatically adapted to match the domain sizes well
-    mesh_coarsening_factor = 3     # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1
+    fe_element_shape = "quad"    # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))
+    sectioning = "datum"         # "datum" (default grid slicing for hex compatibility) or "CSG" (Constructive Solid Geometry for perfectly localized domain boundaries, recommended for tet meshes)
+    bridge_thickness = 12        # FE extends this much into MD box, creating the BD
+    default_mesh_size = 10       # default mesh size, which is automatically adapted to match the domain sizes well
+    mesh_coarsening_factor = 3   # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1
     tol = 1e-6
     
     boundary_sets_file = "boundary_sets.json" # Specifies additional sets (nodes, lines, areas) as topological constraints on BOUN_* surfaces. Set to a filename (e.g., "boundary_sets.json") to enable, or None to disable.
     
-    full_elem_bridge = True        # if True, FE elements are always fully covered with MD particles in the BD (mesh size for BD is seperately calculated from rest of FE); if False, MD can also extend into only parts of FE elements (BD mesh size is calculated together with rest of FE)
-    bridge_cellset = True          # if True, BD is a seperate cell set; if False, BD is part of the FE cell set (and no separate BD cellset is created)
-    have_padding = True            # if True, creates a padding layer of FE elements whereever there is no FE(/BD) layer (i.e. where we have PBCs in the MD system)
+    full_elem_bridge = True      # if True, FE elements are always fully covered with MD particles in the BD (mesh size for BD is seperately calculated from rest of FE); if False, MD can also extend into only parts of FE elements (BD mesh size is calculated together with rest of FE)
+    bridge_cellset = True        # if True, BD is a seperate cell set; if False, BD is part of the FE cell set (and no separate BD cellset is created)
+    have_padding = True          # if True, creates a padding layer of FE elements whereever there is no FE(/BD) layer (i.e. where we have PBCs in the MD system)
     
-    mesh_md_region = True          # if True, meshes the MD region as well
-    mesh_cutout_region = True      # if True, meshes the "empty" (cut/notch) region as well
-    have_iface = False             # if True, creates a nodeset at the boundary between the FE(/BD) and the pure MD partition
+    mesh_md_region = True        # if True, meshes the MD region as well
+    mesh_cutout_region = True    # if True, meshes the "empty" (cut/notch) region as well
+    have_iface = False           # if True, creates a nodeset at the boundary between the FE(/BD) and the pure MD partition
     
-    dPBC_correction = True         # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
+    dPBC_correction = True       # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
 
     # --- MD PARAMETERS ---
     md_center_coords = [None, None, None]  # [x, y, z] positioning of MD system: None (keep original), "fe_center" (center MD according to FE boundaries or 0 if FE is None/unbounded), or a number (sets MD center coordinate to this value)
@@ -70,14 +71,14 @@ class ParamConfig:
     notch_width = 10  # width of a centered notch along the specified plane (positive and negative values lead to same result; None means "no notch", function is skipped; 0 will result in width of tol)
     notch_normal = 2  # normal direction of the plane where the notch is cut through; the cut is along that plane; 1: x, 2: y; 3: z
     notch_plane = -1  # part's outer surface plane at which the notch starts to be cut through the whole part (cannot be equal to +/-notch_normal); 1: xhi, -1: xlo, 2: yhi, -2: ylo, 3: zhi, -3: zlo
-    notch_shift = 0  # shift perpendicular to the normal direction of the cut notch; "None" is interpreted as 0
+    notch_shift = 0   # shift perpendicular to the normal direction of the cut notch; "None" is interpreted as 0
     notch_depth = None  # depth of the notch measured from outer notch_plane FE surface (going inside the part no matter if positive or negative); "None" specifies that the notch ranges until the middle of the MD region
 
 
     # --- LAMMPS PREPROCESSING (optional) ---
     # -- General --
-    lammps_potential_file = "silica.potential"  # path to a LAMMPS potential/interaction file (pair_style, pair_coeff, neigh_modify, etc.); if None, only potentials from the .data file header are used
-    lammps_units = "metal"  # LAMMPS unit system; must match the units used in the input .data file (common: "lj", "real", "metal", "si")
+    lammps_potential_file = "silica.potential"   # path to a LAMMPS potential/interaction file (pair_style, pair_coeff, neigh_modify, etc.); if None, only potentials from the .data file header are used
+    lammps_units = "metal"                       # LAMMPS unit system; must match the units used in the input .data file (common: "lj", "real", "metal", "si")
     
     lammps_pressure_target = 0.0                 # if set to a number (units of pressure), applies this pressure via pressure-compensating per-atom forces to the bridge-region atoms during minimization and equilibration (pressure-to-force unit conversion is done automatically based on lammps_units); if None, feature is disabled (no pressure application/compensation)
     lammps_kill_stray_distance = 3               # if set to a number, deletes any atoms that drift further than this distance from the model boundaries (initial boundaries + lammps_fixed_boun_extension) during minimization or equilibration; if None, feature is disabled
@@ -88,14 +89,14 @@ class ParamConfig:
     lammps_neutralize_dipole = True              # if True, automatically counteracts the global dipole moment in all nonperiodic/bridge directions by iteratively shifting external anions prior to minimizations & equilibration
 
     # - Minimization -
-    lammps_minimization = False                 # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion
-    lammps_min_style = "fire"                    # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
-    lammps_min_criteria = "0.0 1e-8 10000 100000"  # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
-    lammps_min_thickness = None                  # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
+    lammps_minimization = False                   # minimization mode: "pre" (before equilibration), "post" (after equilibration), "dual" (both), or False (no minimization/disabled). Minimization is applied to boundary-cut and chain-truncated geometry before notching/cutting, anchor setting, and dpd conversion
+    lammps_min_style = "fire"                     # minimization algorithm: "cg" (conjugate gradient), "fire" (fast inertial relaxation engine), or "sd" (steepest descent)
+    lammps_min_criteria = "0.0 1e-8 10000 100000" # stopping criteria: "etol ftol maxiter maxeval" (energy tol, force tol, max iterations, max force/energy evaluations)
+    lammps_min_thickness = None                   # controls which atoms are free to move during minimization; if set to "bridge", freezes/excludes all atoms for minimization outside bridge_thickness from each non-periodic boundary; if set to a number, uses that thickness instead; if None, leaves all atoms mobile (full-system minimization)
 
     # - Equilibration (time integration) -
-    lammps_equilibration = False                  # if True, runs a LAMMPS time integration after/before (or instead of) minimization
-    lammps_equil_steps = 10000                  # number of time steps to run for equilibration
+    lammps_equilibration = False                 # if True, runs a LAMMPS time integration after/before (or instead of) minimization
+    lammps_equil_steps = 10000                   # number of time steps to run for equilibration
     lammps_equil_timestep = 0.0016               # timestep size in LAMMPS units
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
     lammps_equil_damp = 100.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)

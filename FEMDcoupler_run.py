@@ -12,7 +12,15 @@ def _write_json_atomic(path, data):
     tmp = path + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(data, f, indent=4)
-    os.replace(tmp, path)
+    # Windows blocks replacing a file another worker still has open, so retry briefly
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if attempt == 39:
+                raise
+            time.sleep(0.25)
 
 
 def execute_fe_worker(json_file):
@@ -157,15 +165,21 @@ def run_md_domains(json_file):
     """Run independent MD workers and package their cluster jobs together."""
     with open(json_file) as f:
         params = json.load(f)
+    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+    fail_file = base + '_failed.txt'
     # Ignore bounds left by a previous run; this run recomputes them
     if params.get('md_domains'):
         for key in ('md_domain_bounds', 'md_fracture_domains', 'md_group_file'):
             params.pop(key, None)
-        _write_json_atomic(os.path.abspath(json_file), params)
-    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+        try:
+            _write_json_atomic(os.path.abspath(json_file), params)
+        except OSError as exc:
+            # Without this the FE worker could wait forever for the barrier file
+            with open(fail_file, 'w') as ff:
+                ff.write('Could not update the shared config: {}'.format(exc))
+            raise
     cluster_dir = base + '.cluster'
     group_file = base + '_domains.json'
-    fail_file = base + '_failed.txt'
     bounds_files = ['{}{}_bounds.json'.format(base, i) for i in range(1, len(params['md_domains']) + 1)]
     stale_files = bounds_files + [f + '.tmp' for f in bounds_files] + [group_file + '.tmp', group_file, fail_file]
     for f in stale_files:
