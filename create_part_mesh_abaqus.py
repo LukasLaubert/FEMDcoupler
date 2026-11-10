@@ -531,7 +531,9 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
             elif b_type == 'strip':
                 ax_par = bf['parallel_to'].lower()
                 boun_name = bf['boundary'].lower()
-                ax_perp = next(ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name)
+                _cands = [ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name]
+                _ip = [ax for ax in [['x','y','z'][i] for i in kept_axes] if ax not in boun_name] if len(kept_axes) == 2 else []
+                ax_perp = _ip[0] if _ip else (_cands or [ax_par])[0]
                 physical_partition_coords[ax_perp].append(bf['bounds'][0])
                 physical_partition_coords[ax_perp].append(bf['bounds'][1])
             elif b_type == 'patch':
@@ -1337,8 +1339,38 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
             if edges_found and len(edges_found) > 0:
                 part_obj.Set(edges=edges_found, name=set_name)
                 print("  Created Part set '{}' ({} edges)".format(set_name, len(edges_found)))
+                edge_alias = set_name.replace('BOUN_', 'EDGE_')
+                if edge_alias in part_obj.sets: del part_obj.sets[edge_alias]
+                part_obj.Set(edges=edges_found, name=edge_alias)
+                print("  Created Part set '{}' ({} edges, alias of {})".format(edge_alias, len(edges_found), set_name))
             else:
                 print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
+        allowed_vert_indices = set()
+        for _bn in list(part_obj.sets.keys()):
+            if _bn.startswith('EDGE_'):
+                try:
+                    for _e in part_obj.sets[_bn].edges:
+                        try:
+                            for _vi in _e.getVertices(): allowed_vert_indices.add(_vi)
+                        except Exception: pass
+                except Exception: pass
+        for _s1, _v1 in (('lo', boun_min1), ('hi', boun_max1)):
+            for _s2, _v2 in (('lo', boun_min2), ('hi', boun_max2)):
+                _vname = 'VERT_{}{}_{}{}'.format(ax1_char, _s1, ax2_char, _s2)
+                if _vname in part_obj.sets: del part_obj.sets[_vname]
+                _verts_found = part_obj.vertices.getByBoundingBox(xMin=_v1 - tol_boun, xMax=_v1 + tol_boun,
+                                                                  yMin=_v2 - tol_boun, yMax=_v2 + tol_boun,
+                                                                  zMin=-tol_boun, zMax=tol_boun)
+                _final = []
+                if _verts_found:
+                    for _v in _verts_found:
+                        if not allowed_vert_indices or _v.index in allowed_vert_indices:
+                            _final.append(_v)
+                if _final:
+                    part_obj.Set(vertices=part_module.VertexArray(vertices=_final), name=_vname)
+                    print("  Created Part set '{}' ({} vertices)".format(_vname, len(_final)))
+                else:
+                    print("  WARNING: No vertices for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_vname))
         return
 
     # --- 3D IMPLEMENTATION ---
@@ -1383,7 +1415,7 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
         if not part_obj.faces: print("  ERROR: Part '{}' has no faces.".format(part_obj.name)); return
 
         for set_name in list(part_obj.sets.keys()):
-            if 'BOUN_' in set_name: del part_obj.sets[set_name]
+            if 'BOUN_' in set_name or 'EDGE_' in set_name or 'VERT_' in set_name or 'SURF_' in set_name: del part_obj.sets[set_name]
 
         axes = ['x', 'y', 'z']
         pbc_axis_char = axes[pbc_direction - 1]
@@ -1408,6 +1440,13 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
             print("  Created Part set '{}' ({} faces)".format(max_set_name, len(max_faces)))
         else:
             print("  WARNING: No faces for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(max_set_name))
+        for _bname in (min_set_name, max_set_name):
+            if _bname in part_obj.sets:
+                _sname = _bname.replace('BOUN_', 'SURF_')
+                if _sname in part_obj.sets: del part_obj.sets[_sname]
+                part_obj.Set(faces=part_obj.sets[_bname].faces, name=_sname)
+                print("  Created Part set '{}' (alias of {})".format(_sname, _bname))
+        print("  Skipping EDGE_/VERT_ creation for circular burrito (only BOUN_/SURF_ caps kept).")
     else:
         print("\nCreating Part Outer Boundary Face Sets (BOUN_...) for '{}'...".format(part_obj.name))
         if not part_obj.faces: print("  ERROR: Part '{}' has no faces.".format(part_obj.name)); return
@@ -1447,6 +1486,93 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
                 print("  Created Part set '{}' ({} faces)".format(set_name, len(faces_found)))
             else:
                 print("  WARNING: No faces for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
+        for _bname in list(boundary_defs.keys()):
+            if _bname in part_obj.sets:
+                _sname = _bname.replace('BOUN_', 'SURF_')
+                if _sname in part_obj.sets: del part_obj.sets[_sname]
+                try:
+                    part_obj.Set(faces=part_obj.sets[_bname].faces, name=_sname)
+                    print("  Created Part set '{}' (alias of {})".format(_sname, _bname))
+                except Exception as _e:
+                    print("  WARNING: Could not create SURF alias '{}': {}".format(_sname, _e))
+        _allowed_edge_indices = set()
+        for _bn in list(part_obj.sets.keys()):
+            if _bn.startswith('BOUN_') or _bn.startswith('SURF_'):
+                try:
+                    for _f in part_obj.sets[_bn].faces:
+                        try:
+                            for _ei in _f.getEdges(): _allowed_edge_indices.add(_ei)
+                        except Exception: pass
+                except Exception: pass
+        _edge_defs = []
+        for _ai, _a in enumerate(['x', 'y', 'z']):
+            for _bi in range(_ai + 1, 3):
+                _b = ['x', 'y', 'z'][_bi]
+                for _sa in ('lo', 'hi'):
+                    for _sb in ('lo', 'hi'):
+                        _edge_defs.append((_a, _sa, _b, _sb))
+        _bvals = {'xlo': x_min_boun, 'xhi': x_max_boun, 'ylo': y_min_boun, 'yhi': y_max_boun, 'zlo': z_min_boun, 'zhi': z_max_boun}
+        _svals = {'x_min': x_min_search, 'x_max': x_max_search, 'y_min': y_min_search, 'y_max': y_max_search, 'z_min': z_min_search, 'z_max': z_max_search}
+        _kept_edge_vert_indices = set()
+        for (_a, _sa, _b, _sb) in _edge_defs:
+            _ename = 'EDGE_{}{}_{}{}'.format(_a, _sa, _b, _sb)
+            if _ename in part_obj.sets: del part_obj.sets[_ename]
+            _kwargs = {'xMin': _svals['x_min'] - tol_boun, 'xMax': _svals['x_max'] + tol_boun,
+                       'yMin': _svals['y_min'] - tol_boun, 'yMax': _svals['y_max'] + tol_boun,
+                       'zMin': _svals['z_min'] - tol_boun, 'zMax': _svals['z_max'] + tol_boun}
+            _kwargs[_a + 'Min'] = _bvals[_a + _sa] - tol_boun
+            _kwargs[_a + 'Max'] = _bvals[_a + _sa] + tol_boun
+            _kwargs[_b + 'Min'] = _bvals[_b + _sb] - tol_boun
+            _kwargs[_b + 'Max'] = _bvals[_b + _sb] + tol_boun
+            try:
+                _edges_found = part_obj.edges.getByBoundingBox(**_kwargs)
+            except Exception as _e:
+                print("  WARNING: getByBoundingBox failed for '{}': {}".format(_ename, _e))
+                continue
+            _final = []
+            if _edges_found:
+                for _e in _edges_found:
+                    if not _allowed_edge_indices or _e.index in _allowed_edge_indices:
+                        _final.append(_e)
+            if _final:
+                try:
+                    part_obj.Set(edges=part_module.EdgeArray(edges=_final), name=_ename)
+                except Exception:
+                    part_obj.Set(edges=_final, name=_ename)
+                print("  Created Part set '{}' ({} edges)".format(_ename, len(_final)))
+                try:
+                    for _e in _final:
+                        try:
+                            for _vi in _e.getVertices(): _kept_edge_vert_indices.add(_vi)
+                        except Exception: pass
+                except Exception: pass
+            else:
+                print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_ename))
+        for _sx in ('lo', 'hi'):
+            for _sy in ('lo', 'hi'):
+                for _sz in ('lo', 'hi'):
+                    _vname = 'VERT_x{}_y{}_z{}'.format(_sx, _sy, _sz)
+                    if _vname in part_obj.sets: del part_obj.sets[_vname]
+                    try:
+                        _verts_found = part_obj.vertices.getByBoundingBox(xMin=_bvals['x' + _sx] - tol_boun, xMax=_bvals['x' + _sx] + tol_boun,
+                                                                          yMin=_bvals['y' + _sy] - tol_boun, yMax=_bvals['y' + _sy] + tol_boun,
+                                                                          zMin=_bvals['z' + _sz] - tol_boun, zMax=_bvals['z' + _sz] + tol_boun)
+                    except Exception as _e:
+                        print("  WARNING: getByBoundingBox failed for '{}': {}".format(_vname, _e))
+                        continue
+                    _vfinal = []
+                    if _verts_found:
+                        for _v in _verts_found:
+                            if not _kept_edge_vert_indices or _v.index in _kept_edge_vert_indices:
+                                _vfinal.append(_v)
+                    if _vfinal:
+                        try:
+                            part_obj.Set(vertices=part_module.VertexArray(vertices=_vfinal), name=_vname)
+                        except Exception:
+                            part_obj.Set(vertices=_vfinal, name=_vname)
+                        print("  Created Part set '{}' ({} vertices)".format(_vname, len(_vfinal)))
+                    else:
+                        print("  WARNING: No vertices for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_vname))
 
 
 def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds, boun_set_bounds, tol_boun):
@@ -1462,13 +1588,13 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
         boun_name_key = bf['boundary']
         if sys.version_info[0] < 3: boun_name_key = boun_name_key.encode('utf-8')
         
-        # Must be a subset of an existing BOUN_* set
+        # Must be a subset of an existing BOUN_*/SURF_*/EDGE_*/VERT_* set
         if boun_name_key not in part_obj.sets:
             print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
             continue
 
         # Partition boundary geometry for tet mode (face-local, no bulk slicing)
-        if fe_element_shape == 'tet':
+        if fe_element_shape == 'tet' or is_2d:
             coords_to_partition = {'x': [], 'y': [], 'z': []}
             if b_type == 'point':
                 c = bf['coords']
@@ -1480,9 +1606,14 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
                 coords_to_partition[axes_chars[ax_idx]].append(bf['coord'])
             elif b_type == 'strip':
                 ax_par = bf['parallel_to'].lower()
-                boun_ax = next(ax for ax in axes_chars if ax in boun_name_key)
-                ax_perp = next(ax for ax in axes_chars if ax != ax_par and ax != boun_ax)
-                coords_to_partition[ax_perp].extend(bf['bounds'])
+                _baxes = [ax for ax in axes_chars if ax in boun_name_key.lower()]
+                if is_2d and dropped_axis is not None:
+                    _ip = [axes_chars[i] for i in kept_axes if axes_chars[i] not in _baxes]
+                    _ax_part = _ip[0] if _ip else ax_par
+                else:
+                    _sfree = [ax for ax in axes_chars if ax != ax_par and ax not in _baxes]
+                    _ax_part = _sfree[0] if _sfree else ax_par
+                coords_to_partition[_ax_part].extend(bf['bounds'])
             elif b_type == 'patch':
                 c = bf['center']
                 if 'size' in bf:
@@ -1497,6 +1628,15 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
                             ax_idx = axes_chars.index(ax_char)
                             coords_to_partition[ax_char].extend([c[ax_idx] - w/2.0, c[ax_idx] + w/2.0])
 
+            _parent_for_part = part_obj.sets[boun_name_key]
+            _parent_has_faces = False
+            _parent_has_edges = False
+            try:
+                _parent_has_faces = len(_parent_for_part.faces) > 0
+            except Exception: pass
+            try:
+                _parent_has_edges = len(_parent_for_part.edges) > 0
+            except Exception: pass
             if is_2d and dropped_axis is not None:
                 # 2D: partition edges without partitioning the face, using Datum Planes
                 boun_normal_ax = next(ax for ax in axes_chars if ax in boun_name_key.lower())
@@ -1512,20 +1652,35 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
                             elif ax_idx_3d == kept_axes[1]:
                                 d = part_obj.DatumPlaneByPrincipalPlane(principalPlane=part_module.XZPLANE, offset=coord)
                             
-                            part_obj.PartitionEdgeByDatumPlane(edges=part_obj.sets[boun_name_key].edges, datumPlane=part_obj.datums[d.id])
+                            if _parent_has_edges:
+                                part_obj.PartitionEdgeByDatumPlane(edges=_parent_for_part.edges, datumPlane=part_obj.datums[d.id])
                         except Exception as e:
                             pass
-            else:
-                # 3D: partition faces by datum planes
+            elif fe_element_shape == 'tet':
+                # 3D: partition faces by datum planes (edges if parent is EDGE_*)
                 for axis, principal_plane in [('x', part_module.YZPLANE), ('y', part_module.XZPLANE), ('z', part_module.XYPLANE)]:
                     for coord in coords_to_partition[axis]:
                         try:
                             d = part_obj.DatumPlaneByPrincipalPlane(principalPlane=principal_plane, offset=coord)
-                            part_obj.PartitionFaceByDatumPlane(faces=part_obj.sets[boun_name_key].faces, datumPlane=part_obj.datums[d.id])
+                            if _parent_has_faces:
+                                part_obj.PartitionFaceByDatumPlane(faces=_parent_for_part.faces, datumPlane=part_obj.datums[d.id])
+                            elif _parent_has_edges:
+                                part_obj.PartitionEdgeByDatumPlane(edges=_parent_for_part.edges, datumPlane=part_obj.datums[d.id])
                         except Exception as e:
                             pass
 
         parent_set = part_obj.sets[boun_name_key]
+        _bkey = boun_name_key.lower() if isinstance(boun_name_key, str) else boun_name_key
+        _boun_axes = [ax for ax in axes_chars if ax in _bkey]
+        try:
+            _pdim_faces = len(parent_set.faces) > 0
+        except Exception:
+            _pdim_faces = False
+        try:
+            _pdim_edges = len(parent_set.edges) > 0
+        except Exception:
+            _pdim_edges = False
+        parent_dim = 2 if _pdim_faces else (1 if _pdim_edges else 0)
 
         # Calculate bounding box bounds for extraction based on feature type
         bb_min = [overall_part_bounds['x_min']-tol_boun, overall_part_bounds['y_min']-tol_boun, overall_part_bounds['z_min']-tol_boun]
@@ -1545,8 +1700,9 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
             bb_max[ax_idx] = min(bb_max[ax_idx], val + tol_boun)
         elif b_type == 'strip':
             ax_par = bf['parallel_to'].lower()
-            boun_ax = next(ax for ax in axes_chars if ax in boun_name_key.lower())
-            ax_perp = next(ax for ax in axes_chars if ax != ax_par and ax != boun_ax)
+            _free = [ax for ax in axes_chars if ax != ax_par and ax not in _boun_axes]
+            _ip = [ax for ax in [axes_chars[i] for i in kept_axes] if ax not in _boun_axes] if is_2d else []
+            ax_perp = _ip[0] if _ip else (_free or [ax_par])[0]
             ax_idx = axes_chars.index(ax_perp)
             bb_min[ax_idx] = max(bb_min[ax_idx], bf['bounds'][0] - tol_boun)
             bb_max[ax_idx] = min(bb_max[ax_idx], bf['bounds'][1] + tol_boun)
@@ -1555,7 +1711,7 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
             if 'size' in bf:
                 s = bf['size']
                 for ax_idx, ax_char in enumerate(axes_chars):
-                    if ax_char not in boun_name_key and ax_idx < len(s) and s[ax_idx] > 0:
+                    if (ax_char not in _boun_axes or parent_dim == 0) and ax_idx < len(s) and s[ax_idx] > 0:
                         bb_min[ax_idx] = max(bb_min[ax_idx], c[ax_idx] - s[ax_idx]/2.0 - tol_boun)
                         bb_max[ax_idx] = min(bb_max[ax_idx], c[ax_idx] + s[ax_idx]/2.0 + tol_boun)
             else:
@@ -1572,28 +1728,53 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
             bb_min = [bb_min[kept_axes[0]], bb_min[kept_axes[1]], -tol_boun]
             bb_max = [bb_max[kept_axes[0]], bb_max[kept_axes[1]], tol_boun]
 
-        # Pre-calculate valid indices from the parent set
+        # Pre-calculate valid parent indices with lookup dim clamped to parent dim
         valid_indices = set()
-        target_is_face = b_type in ['strip', 'patch'] and not is_2d
-        target_is_edge = (b_type == 'line' and not is_2d) or (b_type in ['strip', 'patch'] and is_2d)
-        target_is_vertex = b_type == 'point' or (b_type == 'line' and is_2d)
-        
-        if is_2d:
-            # In 2D, parent items are edges
-            for p_item in parent_set.edges:
-                if target_is_edge:
-                    valid_indices.add(p_item.index)
-                elif target_is_vertex:
-                    for vert_idx in p_item.getVertices(): valid_indices.add(vert_idx)
+        if parent_dim >= 2:
+            target_is_face = b_type in ['strip', 'patch'] and not is_2d
+            target_is_edge = (b_type == 'line' and not is_2d) or (b_type in ['strip', 'patch'] and is_2d)
+            target_is_vertex = b_type == 'point' or (b_type == 'line' and is_2d)
+        elif parent_dim == 1:
+            target_is_face = False
+            if is_2d:
+                target_is_edge = b_type in ['strip', 'patch']
+                target_is_vertex = b_type in ['point', 'line']
+            else:
+                _perp_free = (b_type == 'line' and bf['perpendicular_to'].lower() not in boun_name_key.lower())
+                target_is_edge = b_type in ['strip', 'patch'] or (b_type == 'line' and not _perp_free)
+                target_is_vertex = b_type == 'point' or (b_type == 'line' and _perp_free)
         else:
-            # In 3D, parent items are faces
+            target_is_face = False
+            target_is_edge = False
+            target_is_vertex = True
+        _valid_faces, _valid_edges, _valid_verts = set(), set(), set()
+        try:
             for p_item in parent_set.faces:
-                if target_is_face:
-                    valid_indices.add(p_item.index)
-                elif target_is_edge:
-                    for edge_idx in p_item.getEdges(): valid_indices.add(edge_idx)
-                elif target_is_vertex:
-                    for vert_idx in p_item.getVertices(): valid_indices.add(vert_idx)
+                _valid_faces.add(p_item.index)
+                try:
+                    for edge_idx in p_item.getEdges(): _valid_edges.add(edge_idx)
+                except Exception: pass
+                try:
+                    for vert_idx in p_item.getVertices(): _valid_verts.add(vert_idx)
+                except Exception: pass
+        except Exception: pass
+        try:
+            for p_item in parent_set.edges:
+                _valid_edges.add(p_item.index)
+                try:
+                    for vert_idx in p_item.getVertices(): _valid_verts.add(vert_idx)
+                except Exception: pass
+        except Exception: pass
+        try:
+            for p_item in parent_set.vertices:
+                _valid_verts.add(p_item.index)
+        except Exception: pass
+        if target_is_face:
+            valid_indices = _valid_faces
+        elif target_is_edge:
+            valid_indices = _valid_edges
+        elif target_is_vertex:
+            valid_indices = _valid_verts
 
         # Extract items
         if target_is_face: target_entity = part_obj.faces

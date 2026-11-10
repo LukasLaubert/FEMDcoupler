@@ -392,71 +392,66 @@ if sectioning == 'csg':
             if not boun_ax_char: continue
             
             boun_ax_idx = ax_dict[boun_ax_char]
-            boun_coord = part_max[boun_ax_idx] if 'hi' in boun_name else part_min[boun_ax_idx]
+            # Per-axis parent side (mixed names like EDGE_xlo_yhi need each axis separately)
+            _side = lambda _ax: part_max[ax_dict[_ax]] if '{}hi'.format(_ax) in boun_name else part_min[ax_dict[_ax]]
+            boun_coord = _side(boun_ax_char)
+            parent_fixed = dict((_ax, _side(_ax)) for _ax in ['x', 'y', 'z'] if _ax in boun_name)
+            parent_is_edge_vert = boun_name.startswith('edge_') or boun_name.startswith('vert_')
             
             if is_2d:
                 ax_perp_idx = next(idx for idx in kept_axes if idx != boun_ax_idx)
                 if b_type == 'point':
                     c = list(bf['coords'])
-                    c[boun_ax_idx] = boun_coord
+                    for _ax, _v in parent_fixed.items(): c[ax_dict[_ax]] = _v
                     p = occ.addPoint(*(map_2d(c)))
                     local_boundary_entities.append((0, p))
                 elif b_type == 'line':
                     ax_perp = bf['perpendicular_to'].lower()
                     val = bf['coord']
-                    c = [0.0, 0.0, 0.0]
-                    c[boun_ax_idx] = boun_coord
-                    c[ax_dict[ax_perp]] = val
-                    p = occ.addPoint(*(map_2d(c)))
-                    local_boundary_entities.append((0, p))
+                    if ax_perp not in parent_fixed:
+                        c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                        c[ax_dict[ax_perp]] = val
+                        p = occ.addPoint(*(map_2d(c)))
+                        local_boundary_entities.append((0, p))
                 elif b_type == 'strip':
-                    for val in bf['bounds']:
-                        c = [0.0, 0.0, 0.0]
-                        c[boun_ax_idx] = boun_coord
-                        c[ax_perp_idx] = val
-                        p = occ.addPoint(*(map_2d(c)))
-                        local_boundary_entities.append((0, p))
+                    if axes[ax_perp_idx] not in parent_fixed:
+                        for val in bf['bounds']:
+                            c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            c[ax_perp_idx] = val
+                            p = occ.addPoint(*(map_2d(c)))
+                            local_boundary_entities.append((0, p))
                 elif b_type == 'patch':
-                    c_coords = bf['center']
-                    ax_perp = axes[ax_perp_idx]
-                    if 'size' in bf:
-                        w = bf['size'][ax_perp_idx]
-                    else:
-                        w = bf['width_' + ax_perp]
-                    c_val = c_coords[ax_perp_idx]
-                    for val in [c_val - w/2.0, c_val + w/2.0]:
-                        c = [0.0, 0.0, 0.0]
-                        c[boun_ax_idx] = boun_coord
-                        c[ax_perp_idx] = val
-                        p = occ.addPoint(*(map_2d(c)))
-                        local_boundary_entities.append((0, p))
+                    if axes[ax_perp_idx] not in parent_fixed:
+                        c_coords = bf['center']
+                        ax_perp = axes[ax_perp_idx]
+                        if 'size' in bf:
+                            w = bf['size'][ax_perp_idx]
+                        else:
+                            w = bf['width_' + ax_perp]
+                        c_val = c_coords[ax_perp_idx]
+                        for val in [c_val - w/2.0, c_val + w/2.0]:
+                            c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            c[ax_perp_idx] = val
+                            p = occ.addPoint(*(map_2d(c)))
+                            local_boundary_entities.append((0, p))
             else:
                 if b_type == 'point':
                     c = list(bf['coords'])
-                    c[boun_ax_idx] = boun_coord
+                    for _ax, _v in parent_fixed.items(): c[ax_dict[_ax]] = _v
                     p = occ.addPoint(c[0], c[1], c[2])
                     local_boundary_entities.append((0, p))
                 elif b_type == 'line':
                     ax_perp = bf['perpendicular_to'].lower()
                     val = bf['coord']
                     ax_perp_idx = ax_dict[ax_perp]
-                    ax_par_idx = next(i for i in range(3) if i != boun_ax_idx and i != ax_perp_idx)
-                    
-                    pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
-                    pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
-                    pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
-                    pt1[ax_par_idx] = part_min[ax_par_idx] - 100.0; pt2[ax_par_idx] = part_max[ax_par_idx] + 100.0
-                    
-                    p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
-                    l = occ.addLine(p1, p2)
-                    local_boundary_entities.append((1, l))
-                elif b_type == 'strip':
-                    ax_par = bf['parallel_to'].lower()
-                    ax_perp = next(ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name)
-                    ax_perp_idx = ax_dict[ax_perp]
-                    ax_par_idx = ax_dict[ax_par]
-                    
-                    for val in bf['bounds']:
+                    if parent_is_edge_vert:
+                        if ax_perp not in parent_fixed:
+                            pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            pt[ax_perp_idx] = val
+                            local_boundary_entities.append((0, occ.addPoint(*pt)))
+                    else:
+                        ax_par_idx = next(i for i in range(3) if i != boun_ax_idx and i != ax_perp_idx)
+                        
                         pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
                         pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
                         pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
@@ -465,22 +460,61 @@ if sectioning == 'csg':
                         p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
                         l = occ.addLine(p1, p2)
                         local_boundary_entities.append((1, l))
+                elif b_type == 'strip':
+                    ax_par = bf['parallel_to'].lower()
+                    ax_par_idx = ax_dict[ax_par]
+                    _perp_cands = [ax for ax in ['x', 'y', 'z'] if ax != ax_par and ax not in boun_name]
+                    if parent_is_edge_vert:
+                        if _perp_cands and _perp_cands[0] not in parent_fixed:
+                            for val in bf['bounds']:
+                                pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                pt[ax_dict[_perp_cands[0]]] = val
+                                local_boundary_entities.append((0, occ.addPoint(*pt)))
+                        elif not _perp_cands and ax_par not in parent_fixed:
+                            for val in bf['bounds']:
+                                pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                pt[ax_par_idx] = val
+                                local_boundary_entities.append((0, occ.addPoint(*pt)))
+                    elif _perp_cands:
+                        ax_perp = _perp_cands[0]
+                        ax_perp_idx = ax_dict[ax_perp]
+                        
+                        for val in bf['bounds']:
+                            pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
+                            pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
+                            pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
+                            pt1[ax_par_idx] = part_min[ax_par_idx] - 100.0; pt2[ax_par_idx] = part_max[ax_par_idx] + 100.0
+                            p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
+                            l = occ.addLine(p1, p2)
+                            local_boundary_entities.append((1, l))
                 elif b_type == 'patch':
                     c_coords = bf['center']
                     s = bf.get('size')
+                    if parent_is_edge_vert:
+                        _free = [ax for ax in ['x', 'y', 'z'] if ax not in boun_name]
+                        if len(_free) == 1:
+                            _fi = ax_dict[_free[0]]
+                            _w = s[_fi] if s is not None and _fi < len(s) else bf.get('width_' + _free[0], 0.0)
+                            if _w and _w > 0:
+                                for val in [c_coords[_fi] - _w/2.0, c_coords[_fi] + _w/2.0]:
+                                    pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                    pt[_fi] = val
+                                    local_boundary_entities.append((0, occ.addPoint(*pt)))
+                        pts_plane = []
+                        s = None
+                    else:
+                        pts_plane = []
+                        for ax_char in ['x', 'y', 'z']:
+                            if ax_char not in boun_name:
+                                ax_idx = ax_dict[ax_char]
+                                c_val = c_coords[ax_idx]
+                                if s is not None and ax_idx < len(s):
+                                    w = s[ax_idx]
+                                else:
+                                    w = bf['width_' + ax_char]
+                                pts_plane.append([c_val - w/2.0, c_val + w/2.0])
                     
-                    pts_plane = []
-                    for ax_char in ['x', 'y', 'z']:
-                        if ax_char not in boun_name:
-                            ax_idx = ax_dict[ax_char]
-                            c_val = c_coords[ax_idx]
-                            if s is not None and ax_idx < len(s):
-                                w = s[ax_idx]
-                            else:
-                                w = bf['width_' + ax_char]
-                            pts_plane.append([c_val - w/2.0, c_val + w/2.0])
-                    
-                    if s is not None:
+                    if pts_plane:
                         ax_non_boun = [ax for ax in ['x', 'y', 'z'] if ax not in boun_name]
                         idx1, idx2 = ax_dict[ax_non_boun[0]], ax_dict[ax_non_boun[1]]
                         
@@ -562,97 +596,131 @@ else:
             if not boun_ax_char: continue
             
             boun_ax_idx = ax_dict[boun_ax_char]
-            boun_coord = part_max[boun_ax_idx] if 'hi' in boun_name else part_min[boun_ax_idx]
+            # Per-axis parent side (mixed names like EDGE_xlo_yhi need each axis separately)
+            _side = lambda _ax: part_max[ax_dict[_ax]] if '{}hi'.format(_ax) in boun_name else part_min[ax_dict[_ax]]
+            boun_coord = _side(boun_ax_char)
+            parent_fixed = dict((_ax, _side(_ax)) for _ax in ['x', 'y', 'z'] if _ax in boun_name)
+            parent_is_edge_vert = boun_name.startswith('edge_') or boun_name.startswith('vert_')
             
             if is_2d:
                 ax_perp_idx = next(idx for idx in kept_axes if idx != boun_ax_idx)
                 if b_type == 'point':
                     c = list(bf['coords'])
-                    c[boun_ax_idx] = boun_coord
+                    for _ax, _v in parent_fixed.items(): c[ax_dict[_ax]] = _v
                     p = occ.addPoint(*(map_2d(c)))
                     local_boundary_entities.append((0, p))
                 elif b_type == 'line':
                     ax_perp = bf['perpendicular_to'].lower()
                     val = bf['coord']
-                    c = [0.0, 0.0, 0.0]
-                    c[boun_ax_idx] = boun_coord
-                    c[ax_dict[ax_perp]] = val
-                    p = occ.addPoint(*(map_2d(c)))
-                    local_boundary_entities.append((0, p))
+                    if ax_perp not in parent_fixed:
+                        c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                        c[ax_dict[ax_perp]] = val
+                        p = occ.addPoint(*(map_2d(c)))
+                        local_boundary_entities.append((0, p))
                 elif b_type == 'strip':
-                    for val in bf['bounds']:
-                        c = [0.0, 0.0, 0.0]
-                        c[boun_ax_idx] = boun_coord
-                        c[ax_perp_idx] = val
-                        p = occ.addPoint(*(map_2d(c)))
-                        local_boundary_entities.append((0, p))
+                    if axes[ax_perp_idx] not in parent_fixed:
+                        for val in bf['bounds']:
+                            c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            c[ax_perp_idx] = val
+                            p = occ.addPoint(*(map_2d(c)))
+                            local_boundary_entities.append((0, p))
                 elif b_type == 'patch':
-                    c_coords = bf['center']
-                    ax_perp = axes[ax_perp_idx]
-                    if 'size' in bf:
-                        w = bf['size'][ax_perp_idx]
-                    else:
-                        w = bf['width_' + ax_perp]
-                    c_val = c_coords[ax_perp_idx]
-                    for val in [c_val - w/2.0, c_val + w/2.0]:
-                        c = [0.0, 0.0, 0.0]
-                        c[boun_ax_idx] = boun_coord
-                        c[ax_perp_idx] = val
-                        p = occ.addPoint(*(map_2d(c)))
-                        local_boundary_entities.append((0, p))
+                    if axes[ax_perp_idx] not in parent_fixed:
+                        c_coords = bf['center']
+                        ax_perp = axes[ax_perp_idx]
+                        if 'size' in bf:
+                            w = bf['size'][ax_perp_idx]
+                        else:
+                            w = bf['width_' + ax_perp]
+                        c_val = c_coords[ax_perp_idx]
+                        for val in [c_val - w/2.0, c_val + w/2.0]:
+                            c = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            c[ax_perp_idx] = val
+                            p = occ.addPoint(*(map_2d(c)))
+                            local_boundary_entities.append((0, p))
             else:
                 if b_type == 'point':
                     c = list(bf['coords'])
-                    c[boun_ax_idx] = boun_coord
+                    for _ax, _v in parent_fixed.items(): c[ax_dict[_ax]] = _v
                     p = occ.addPoint(c[0], c[1], c[2])
                     local_boundary_entities.append((0, p))
                 elif b_type == 'line':
                     ax_perp = bf['perpendicular_to'].lower()
                     val = bf['coord']
                     ax_perp_idx = ax_dict[ax_perp]
-                    ax_par_idx = next(i for i in range(3) if i != boun_ax_idx and i != ax_perp_idx)
-                    
-                    pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
-                    pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
-                    pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
-                    pt1[ax_par_idx] = part_min[ax_par_idx] - 100.0; pt2[ax_par_idx] = part_max[ax_par_idx] + 100.0
-                    
-                    p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
-                    l = occ.addLine(p1, p2)
-                    local_boundary_entities.append((1, l))
-                elif b_type == 'strip':
-                    ax_par = bf['parallel_to'].lower()
-                    ax_par_idx = ax_dict[ax_par]
-                    ax_perp_idx = next(i for i in range(3) if i != boun_ax_idx and i != ax_par_idx)
-                    
-                    for val in bf['bounds']:
+                    if parent_is_edge_vert:
+                        if ax_perp not in parent_fixed:
+                            pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                            pt[ax_perp_idx] = val
+                            local_boundary_entities.append((0, occ.addPoint(*pt)))
+                    else:
+                        ax_par_idx = next(i for i in range(3) if i != boun_ax_idx and i != ax_perp_idx)
+                        
                         pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
                         pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
                         pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
                         pt1[ax_par_idx] = part_min[ax_par_idx] - 100.0; pt2[ax_par_idx] = part_max[ax_par_idx] + 100.0
+                        
                         p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
                         l = occ.addLine(p1, p2)
                         local_boundary_entities.append((1, l))
+                elif b_type == 'strip':
+                    ax_par = bf['parallel_to'].lower()
+                    ax_par_idx = ax_dict[ax_par]
+                    _perp_cands = [ax for ax in ['x', 'y', 'z'] if ax != ax_par and ax not in boun_name]
+                    if parent_is_edge_vert:
+                        if _perp_cands and _perp_cands[0] not in parent_fixed:
+                            for val in bf['bounds']:
+                                pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                pt[ax_dict[_perp_cands[0]]] = val
+                                local_boundary_entities.append((0, occ.addPoint(*pt)))
+                        elif not _perp_cands and ax_par not in parent_fixed:
+                            for val in bf['bounds']:
+                                pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                pt[ax_par_idx] = val
+                                local_boundary_entities.append((0, occ.addPoint(*pt)))
+                    elif _perp_cands:
+                        ax_perp_idx = ax_dict[_perp_cands[0]]
+                        
+                        for val in bf['bounds']:
+                            pt1 = [0.0, 0.0, 0.0]; pt2 = [0.0, 0.0, 0.0]
+                            pt1[boun_ax_idx] = boun_coord; pt2[boun_ax_idx] = boun_coord
+                            pt1[ax_perp_idx] = val; pt2[ax_perp_idx] = val
+                            pt1[ax_par_idx] = part_min[ax_par_idx] - 100.0; pt2[ax_par_idx] = part_max[ax_par_idx] + 100.0
+                            p1 = occ.addPoint(*pt1); p2 = occ.addPoint(*pt2)
+                            l = occ.addLine(p1, p2)
+                            local_boundary_entities.append((1, l))
                 elif b_type == 'patch':
                     c = bf['center']
                     s = list(bf.get('size', [0.0, 0.0, 0.0]))
                     if 'size' not in bf:
                         for ax in ['x', 'y', 'z']:
                             if 'width_' + ax in bf: s[ax_dict[ax]] = bf['width_' + ax]
+                    if parent_is_edge_vert:
+                        _free = [ax for ax in ['x', 'y', 'z'] if ax not in boun_name]
+                        if len(_free) == 1:
+                            _fi = ax_dict[_free[0]]
+                            if _fi < len(s) and s[_fi] and s[_fi] > 0:
+                                for val in [c[_fi] - s[_fi]/2.0, c[_fi] + s[_fi]/2.0]:
+                                    pt = [parent_fixed.get(_ax, 0.0) for _ax in ['x', 'y', 'z']]
+                                    pt[_fi] = val
+                                    local_boundary_entities.append((0, occ.addPoint(*pt)))
+                        s = [0.0, 0.0, 0.0]
                     
-                    ax_par1, ax_par2 = [i for i in range(3) if i != boun_ax_idx]
-                    min1, max1 = c[ax_par1] - s[ax_par1]/2.0, c[ax_par1] + s[ax_par1]/2.0
-                    min2, max2 = c[ax_par2] - s[ax_par2]/2.0, c[ax_par2] + s[ax_par2]/2.0
-                    
-                    def make_pt(v1, v2):
-                        pt = [0.0, 0.0, 0.0]; pt[boun_ax_idx] = boun_coord
-                        pt[ax_par1] = v1; pt[ax_par2] = v2
-                        return occ.addPoint(*pt)
-                    
-                    pts = [make_pt(min1, min2), make_pt(max1, min2), make_pt(max1, max2), make_pt(min1, max2)]
-                    for j in range(4):
-                        l = occ.addLine(pts[j], pts[(j+1)%4])
-                        local_boundary_entities.append((1, l))
+                    if not parent_is_edge_vert:
+                        ax_par1, ax_par2 = [i for i in range(3) if i != boun_ax_idx]
+                        min1, max1 = c[ax_par1] - s[ax_par1]/2.0, c[ax_par1] + s[ax_par1]/2.0
+                        min2, max2 = c[ax_par2] - s[ax_par2]/2.0, c[ax_par2] + s[ax_par2]/2.0
+                        
+                        def make_pt(v1, v2):
+                            pt = [0.0, 0.0, 0.0]; pt[boun_ax_idx] = boun_coord
+                            pt[ax_par1] = v1; pt[ax_par2] = v2
+                            return occ.addPoint(*pt)
+                        
+                        pts = [make_pt(min1, min2), make_pt(max1, min2), make_pt(max1, max2), make_pt(min1, max2)]
+                        for j in range(4):
+                            l = occ.addLine(pts[j], pts[(j+1)%4])
+                            local_boundary_entities.append((1, l))
         else:
             if b_type == 'point':
                 c = bf['coords']
@@ -664,8 +732,10 @@ else:
             elif b_type == 'strip':
                 ax_par = bf['parallel_to'].lower()
                 boun_name = bf['boundary'].lower()
-                ax_perp = next(ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name)
-                pc[['x', 'y', 'z'].index(ax_perp)].update(bf['bounds'])
+                _perp_cands = [ax for ax in ['x', 'y', 'z'] if ax != ax_par and ax not in boun_name]
+                _ip = [ax for ax in [['x', 'y', 'z'][i] for i in kept_axes] if ax not in boun_name] if is_2d else []
+                ax_use = _ip[0] if _ip else (_perp_cands or [ax_par])[0]
+                pc[['x', 'y', 'z'].index(ax_use)].update(bf['bounds'])
             elif b_type == 'patch':
                 c_coords = bf['center']
                 if 'size' in bf:
@@ -803,6 +873,33 @@ def is_boun_entity_non_pad(ent_tag):
     adj_vols = gmsh.model.getAdjacencies(boun_dim, ent_tag)[0]
     return any(v not in pad_vol_set for v in adj_vols)
 
+def is_entity_non_pad(ent_dim, ent_tag):
+    """Return True if this lower-dim boundary entity touches at least one non-PAD volume."""
+    if not pad_vol_set: return True
+    try:
+        if ent_dim == boun_dim:
+            adj_vols = gmsh.model.getAdjacencies(ent_dim, ent_tag)[0]
+            return any(v not in pad_vol_set for v in adj_vols)
+        if ent_dim == 1:
+            up_surfs = gmsh.model.getAdjacencies(1, ent_tag)[0]
+            if not up_surfs: return True
+            for s in up_surfs:
+                adj_vols = gmsh.model.getAdjacencies(2, abs(s))[0]
+                if any(v not in pad_vol_set for v in adj_vols): return True
+            return False
+        if ent_dim == 0:
+            up_edges = gmsh.model.getAdjacencies(0, ent_tag)[0]
+            if not up_edges: return True
+            for e in up_edges:
+                up_surfs = gmsh.model.getAdjacencies(1, abs(e))[0]
+                for s in up_surfs:
+                    adj_vols = gmsh.model.getAdjacencies(2, abs(s))[0]
+                    if any(v not in pad_vol_set for v in adj_vols): return True
+            return False
+    except Exception:
+        return True
+    return True
+
 # Compute geometry-derived search bounds (must cover the entire domain for arbitrarily large models)
 if is_2d:
     _sb_min = list(map_2d(pad_min))
@@ -815,6 +912,7 @@ for k in range(3):
     _sb_min[k] -= _sb_margin
     _sb_max[k] += _sb_margin
 
+_boun_surf_tags = {}
 for i, ax in enumerate(axes):
     if is_2d and i == dropped_axis: continue
     if burrito_radius and i != pbc_dir - 1: continue
@@ -845,11 +943,92 @@ for i, ax in enumerate(axes):
     lo_tags = [e[1] for e in lo_b if is_boun_entity_non_pad(e[1])]
     hi_tags = [e[1] for e in hi_b if is_boun_entity_non_pad(e[1])]
     if lo_tags: 
+        _boun_surf_tags[(i, 'lo')] = lo_tags
         gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"BOUN_{ax}lo")
         print(f"Created Physical Group 'BOUN_{ax}lo' ({len(lo_tags)} entities)")
+        if is_2d:
+            gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"EDGE_{ax}lo")
+            print(f"Created Physical Group 'EDGE_{ax}lo' ({len(lo_tags)} entities)")
+        elif not is_2d:
+            gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"SURF_{ax}lo")
+            print(f"Created Physical Group 'SURF_{ax}lo' ({len(lo_tags)} entities)")
     if hi_tags: 
+        _boun_surf_tags[(i, 'hi')] = hi_tags
         gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"BOUN_{ax}hi")
         print(f"Created Physical Group 'BOUN_{ax}hi' ({len(hi_tags)} entities)")
+        if is_2d:
+            gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"EDGE_{ax}hi")
+            print(f"Created Physical Group 'EDGE_{ax}hi' ({len(hi_tags)} entities)")
+        elif not is_2d:
+            gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"SURF_{ax}hi")
+            print(f"Created Physical Group 'SURF_{ax}hi' ({len(hi_tags)} entities)")
+
+# ==============================================================================
+# Boundary Edge (EDGE_*) and Vertex (VERT_*) Node Sets (always auto-created)
+# 3D: 12x EDGE_<ax><side>_<ax><side> + 8x VERT_x_y_z corners
+# 2D rectangular: 4x VERT_<ax><side>_<ax><side> corners (EDGE_* already aliased above)
+# Circular burrito: EDGE/VERT skipped (rim would need curve-specific logic)
+# ==============================================================================
+if burrito_radius is not None:
+    print("Skipping EDGE_/VERT_ creation for circular burrito (only BOUN_/SURF_ caps kept).")
+elif is_2d:
+    if len(kept_axes) == 2:
+        _ax1, _ax2 = axes[kept_axes[0]], axes[kept_axes[1]]
+        for _s1, _v1 in (('lo', part_min[kept_axes[0]]), ('hi', part_max[kept_axes[0]])):
+            for _s2, _v2 in (('lo', part_min[kept_axes[1]]), ('hi', part_max[kept_axes[1]])):
+                _b_min, _b_max = list(_sb_min), list(_sb_max)
+                _r1, _r2 = kept_axes.index(kept_axes[0]), kept_axes.index(kept_axes[1])
+                _b_min[_r1] = _v1 - tol; _b_max[_r1] = _v1 + tol
+                _b_min[_r2] = _v2 - tol; _b_max[_r2] = _v2 + tol
+                _b_min[2] = -tol; _b_max[2] = tol
+                _ents = gmsh.model.getEntitiesInBoundingBox(*(_b_min + _b_max), dim=0)
+                _tags = [e[1] for e in _ents if is_entity_non_pad(0, e[1])]
+                _vname = f"VERT_{_ax1}{_s1}_{_ax2}{_s2}"
+                if _tags:
+                    gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
+                    print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
+else:
+    _pairs = [(0, 1), (0, 2), (1, 2)]
+    for _a, _b in _pairs:
+        _axa, _axb = axes[_a], axes[_b]
+        for _sa in ('lo', 'hi'):
+            for _sb in ('lo', 'hi'):
+                _surfs_a = _boun_surf_tags.get((_a, _sa), [])
+                _surfs_b = _boun_surf_tags.get((_b, _sb), [])
+                if not _surfs_a or not _surfs_b:
+                    continue
+                _curves_a = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _surfs_a], oriented=False)}
+                _curves_b = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _surfs_b], oriented=False)}
+                _ax_free = 3 - _a - _b
+                _va = part_max[_a] if _sa == 'hi' else part_min[_a]
+                _vb = part_max[_b] if _sb == 'hi' else part_min[_b]
+                _tags = []
+                for _t in sorted(_curves_a | _curves_b):
+                    _bb = gmsh.model.getBoundingBox(1, _t)
+                    if abs(_bb[_a] - _va) > tol or abs(_bb[_a + 3] - _va) > tol:
+                        continue
+                    if abs(_bb[_b] - _vb) > tol or abs(_bb[_b + 3] - _vb) > tol:
+                        continue
+                    if _bb[_ax_free] < part_min[_ax_free] - tol or _bb[_ax_free + 3] > part_max[_ax_free] + tol:
+                        continue
+                    _tags.append(_t)
+                _ename = f"EDGE_{_axa}{_sa}_{_axb}{_sb}"
+                if _tags:
+                    gmsh.model.addPhysicalGroup(1, _tags, name=_ename)
+                    print(f"Created Physical Group '{_ename}' ({len(_tags)} entities)")
+    for _sx, _vx in (('lo', part_min[0]), ('hi', part_max[0])):
+        for _sy, _vy in (('lo', part_min[1]), ('hi', part_max[1])):
+            for _sz, _vz in (('lo', part_min[2]), ('hi', part_max[2])):
+                _b_min, _b_max = list(_sb_min), list(_sb_max)
+                _b_min[0] = _vx - tol; _b_max[0] = _vx + tol
+                _b_min[1] = _vy - tol; _b_max[1] = _vy + tol
+                _b_min[2] = _vz - tol; _b_max[2] = _vz + tol
+                _ents = gmsh.model.getEntitiesInBoundingBox(*(_b_min + _b_max), dim=0)
+                _tags = [e[1] for e in _ents if is_entity_non_pad(0, e[1])]
+                _vname = f"VERT_x{_sx}_y{_sy}_z{_sz}"
+                if _tags:
+                    gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
+                    print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
 
 # ==============================================================================
 # Custom Boundary Feature Sets
@@ -866,7 +1045,8 @@ for bf in boundary_features:
     boun_name = bf['boundary'].lower()
     for i, ax in enumerate(axes):
         if ax in boun_name:
-            val = part_max[i] if 'hi' in boun_name else part_min[i]
+            # Per-axis side check (names like EDGE_xlo_yhi mix lo and hi)
+            val = part_max[i] if f'{ax}hi' in boun_name else part_min[i]
             bb_min[i] = val - tol
             bb_max[i] = val + tol
             
@@ -886,17 +1066,20 @@ for bf in boundary_features:
         ent_dim = 1 if not is_2d else 0
     elif b_type == 'strip':
         ax_par = bf['parallel_to'].lower()
-        ax_perp = next(ax for ax in ['x','y','z'] if ax != ax_par and ax not in boun_name)
+        _perp_cands = [ax for ax in ['x', 'y', 'z'] if ax != ax_par and ax not in boun_name]
+        _ip = [ax for ax in [['x', 'y', 'z'][i] for i in kept_axes] if ax not in boun_name] if is_2d else []
+        ax_perp = _ip[0] if _ip else (_perp_cands or [ax_par])[0]
         ax_idx = ['x', 'y', 'z'].index(ax_perp)
         bb_min[ax_idx] = bf['bounds'][0] - tol
         bb_max[ax_idx] = bf['bounds'][1] + tol
         ent_dim = 2 if not is_2d else 1
     elif b_type == 'patch':
         c = bf['center']
+        _is_vert_parent = boun_name.startswith('vert_')
         if 'size' in bf:
             s = bf['size']
             for ax_idx, ax_char in enumerate(['x', 'y', 'z']):
-                if ax_char not in boun_name and ax_idx < len(s) and s[ax_idx] > 0:
+                if (ax_char not in boun_name or _is_vert_parent) and ax_idx < len(s) and s[ax_idx] > 0:
                     bb_min[ax_idx] = max(bb_min[ax_idx], c[ax_idx] - s[ax_idx]/2.0 - tol)
                     bb_max[ax_idx] = min(bb_max[ax_idx], c[ax_idx] + s[ax_idx]/2.0 + tol)
         else:
@@ -915,34 +1098,42 @@ for bf in boundary_features:
         bb_min, bb_max = m_min, m_max
         bb_min[2], bb_max[2] = -tol, tol
 
-    boun_ents = gmsh.model.getEntitiesInBoundingBox(*(bb_min + bb_max), dim=ent_dim)
-
-    # Find parent BOUN physical group
+    # Find parent boundary physical group with lookup dim clamped to parent dim
     boun_name_key = bf['boundary'].lower()
     boun_dim_search = 1 if is_2d else 2
     parent_tags = []
-    
-    for pg_dim, pg_tag in gmsh.model.getPhysicalGroups(boun_dim_search):
+    parent_dim = boun_dim_search
+
+    for pg_dim, pg_tag in gmsh.model.getPhysicalGroups():
         if gmsh.model.getPhysicalName(pg_dim, pg_tag).lower() == boun_name_key:
             parent_tags = gmsh.model.getEntitiesForPhysicalGroup(pg_dim, pg_tag)
+            parent_dim = pg_dim
             break
-            
+
     if len(parent_tags) == 0:
         print(f"  WARNING: Parent set '{boun_name_key}' not found. Cannot create custom set '{set_name}'.")
         continue
 
+    eff_dim = min(ent_dim, parent_dim)
+    if b_type == 'line' and parent_dim > 0:
+        _perp_ax = bf['perpendicular_to'].lower()
+        _kept = ['x', 'y', 'z'] if not is_2d else [axes[i] for i in kept_axes]
+        if _perp_ax in [ax for ax in _kept if ax not in boun_name]:
+            eff_dim = min(eff_dim, parent_dim - 1)
+    boun_ents = gmsh.model.getEntitiesInBoundingBox(*(bb_min + bb_max), dim=eff_dim)
+
     # Pre-calculate valid tags from the parent set
     valid_tags = set()
-    if ent_dim == boun_dim_search:
+    if eff_dim == parent_dim:
         valid_tags.update(abs(t) for t in parent_tags)
-    elif ent_dim == boun_dim_search - 1:
+    elif eff_dim == parent_dim - 1:
         for p_tag in parent_tags:
-            _, down = gmsh.model.getAdjacencies(boun_dim_search, abs(p_tag))
+            _, down = gmsh.model.getAdjacencies(parent_dim, abs(p_tag))
             valid_tags.update(abs(t) for t in down)
-    elif ent_dim == boun_dim_search - 2:
+    elif eff_dim == parent_dim - 2:
         if fe_element_shape == 'tet':
             for p_tag in parent_tags:
-                p_bb = gmsh.model.getBoundingBox(boun_dim_search, abs(p_tag))
+                p_bb = gmsh.model.getBoundingBox(parent_dim, abs(p_tag))
                 p_bb_expanded = [
                     p_bb[0] - tol, p_bb[1] - tol, p_bb[2] - tol,
                     p_bb[3] + tol, p_bb[4] + tol, p_bb[5] + tol
@@ -951,15 +1142,15 @@ for bf in boundary_features:
                 valid_tags.update(abs(node[1]) for node in surf_nodes)
         else:
             for p_tag in parent_tags:
-                _, down_edges = gmsh.model.getAdjacencies(boun_dim_search, abs(p_tag))
+                _, down_edges = gmsh.model.getAdjacencies(parent_dim, abs(p_tag))
                 for e_tag in down_edges:
-                    _, down_nodes = gmsh.model.getAdjacencies(boun_dim_search - 1, abs(e_tag))
+                    _, down_nodes = gmsh.model.getAdjacencies(parent_dim - 1, abs(e_tag))
                     valid_tags.update(abs(t) for t in down_nodes)
 
     tags = [e[1] for e in boun_ents if e[1] in valid_tags]
             
     if tags:
-        gmsh.model.addPhysicalGroup(ent_dim, tags, name=set_name)
+        gmsh.model.addPhysicalGroup(eff_dim, tags, name=set_name)
         print(f"Created Custom Boundary Physical Group '{set_name}' ({len(tags)} entities) from parent '{boun_name_key}'")
     else:
         print(f"WARNING: No valid entities found for Custom Set '{set_name}' within parent '{boun_name_key}'")
@@ -1266,7 +1457,7 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
     custom_names = [bf['name'] for bf in params.get('boundary_features', [])]
     custom_pattern = '|'.join(custom_names) if custom_names else ''
     if custom_pattern: custom_pattern = '|' + custom_pattern
-    valid_nset_patterns = r'^(FE|BD\d*|MD\d*|PAD|EMPTY|BOUN_.*|iface' + custom_pattern + r')$'
+    valid_nset_patterns = r'^(FE|BD\d*|MD\d*|PAD|EMPTY|BOUN_.*|SURF_.*|EDGE_.*|VERT_.*|iface' + custom_pattern + r')$'
     valid_elset_patterns = r'^(FE|BD\d*|MD\d*|PAD|EMPTY)$'
     
     keep_nsets = {name: items for name, items in flat_nsets.items() if re.match(valid_nset_patterns, name) and items}
