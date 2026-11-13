@@ -101,6 +101,7 @@ class ParamConfig:
     lammps_equil_temp = 300.0                    # target temperature for the NVT ensemble
     lammps_equil_damp = 100.0                    # temperature damping factor (will be multiplied by timestep, i.e. equil_damp*equil_timestep)
     lammps_equil_thickness = None                # controls which atoms are time integrated; if set to "bridge", freezes all atoms outside the bridge_thickness layer(s); if set to a number, uses that thickness instead; if None, integrates all atoms (full-system equilibration)
+    lammps_thermo_output = None                  # custom LAMMPS thermo columns as one string, pasted after "thermo_style custom" (e.g. "step temp epair emol etotal press vol"); if None, LAMMPS default columns are used (Step Temp E_pair E_mol TotEng Press Volume)
 
     # -- LAMMPS EXECUTION SETTINGS --
     lammps_execution_mode = "slurm"              # execution mode for LAMMPS preprocessing: "local" starts LAMMPS directly; "slurm" creates an execution directory with a job script for semi-automatic cluster submission

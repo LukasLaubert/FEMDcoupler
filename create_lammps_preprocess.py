@@ -122,6 +122,57 @@ def _read_data_bounds(data_filepath):
     return bounds
 
 
+# Copies only potential-file references that exist on disk next to it.
+def _potential_dependency_files(potential_file, _seen=None):
+    """Return files referenced by a potential file that exist on disk."""
+    if _seen is None:
+        _seen = set()
+    found = []
+    if potential_file:
+        potential_file = os.path.expanduser(potential_file)
+    if not potential_file or not os.path.isfile(potential_file):
+        return found
+    real = os.path.realpath(potential_file)
+    if real in _seen:
+        return found
+    _seen.add(real)
+    base_dir = os.path.dirname(os.path.abspath(potential_file))
+    try:
+        with open(potential_file, "r") as handle:
+            text = handle.read()
+    except (OSError, IOError):
+        return found
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        # Follow nested includes: `include other.file`
+        if parts[0].lower() == "include" and len(parts) >= 2:
+            inc = os.path.expanduser(parts[1].strip("\"'"))
+            cand = inc if os.path.isabs(inc) else os.path.join(base_dir, inc)
+            if os.path.isfile(cand) and os.path.realpath(cand) not in _seen:
+                found.append(os.path.abspath(cand))
+                found.extend([p for p in _potential_dependency_files(cand, _seen) if p not in found])
+            continue
+        for token in parts:
+            tok = token.strip("\"',;")
+            if not tok or tok.startswith("$") or tok.startswith("v_"):
+                continue
+            try:
+                float(tok)
+                continue
+            except ValueError:
+                pass
+            tok = os.path.expanduser(tok)
+            cand = tok if os.path.isabs(tok) else os.path.join(base_dir, tok)
+            if os.path.isfile(cand):
+                abs_cand = os.path.abspath(cand)
+                if abs_cand != os.path.abspath(potential_file) and abs_cand not in found:
+                    found.append(abs_cand)
+    return sorted(found)
+
+
 # ==============================================================================
 # LAMMPS input script generation
 # ==============================================================================
@@ -151,6 +202,7 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     p_target_raw       = params.get('lammps_pressure_target')
     pressure_target    = float(p_target_raw) if p_target_raw is not None else None
     bridge_thickness   = float(params.get('bridge_thickness', 10.0))
+    thermo_output      = params.get('lammps_thermo_output')
     
     # Kill Zone
     k_raw              = params.get('lammps_kill_stray_distance')
@@ -233,6 +285,14 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
     lines.append("")
     lines.append("# Read data")
     lines.append("read_data {}".format(data_path_lmp))
+    lines.append("")
+    # Potentials before first run 0 so ghost atoms exist for bonded pairs.
+    if potential_file is not None:
+        pot_path_lmp = os.path.basename(potential_file).replace("\\", "/") if is_cluster else potential_file.replace("\\", "/")
+        lines.append("# Interaction potentials")
+        lines.append("include {}".format(pot_path_lmp))
+    if thermo_output:
+        lines.append("thermo_style custom {}".format(thermo_output))
     
     # Capture original box dimensions from the data file (Optimal Periodic BCs)
     # These serve as the master geographic frame for all physics, local regions, and dipole logic.
@@ -449,12 +509,6 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
             harmonic_fixes_pre.extend([hlo, hhi])
         lines.append("")
 
-    # Include potential file if specified
-    if potential_file is not None:
-        pot_path_lmp = os.path.basename(potential_file).replace("\\", "/") if is_cluster else potential_file.replace("\\", "/")
-        lines.append("# Interaction potentials")
-        lines.append("include {}".format(pot_path_lmp))
-        lines.append("")
 
     # Bridge pressure compensation
     pressure_bridge = pressure_target is not None
@@ -832,11 +886,13 @@ def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
             # 1. Copy data file to cluster dir
             shutil.copy2(intermediate_data_path, os.path.join(cluster_dir, os.path.basename(intermediate_data_path)))
             
-            # 2. Copy potential file if needed
+            # Copy potential file and existing files it references.
             potential_file = params.get('lammps_potential_file')
             if potential_file:
                 if os.path.exists(potential_file):
                     shutil.copy2(potential_file, os.path.join(cluster_dir, os.path.basename(potential_file)))
+                    for dep in _potential_dependency_files(potential_file):
+                        shutil.copy2(dep, os.path.join(cluster_dir, os.path.basename(dep)))
                 else:
                     print("WARNING: Potential file '{}' not found on disk. It was not copied to cluster directory.".format(potential_file))
 

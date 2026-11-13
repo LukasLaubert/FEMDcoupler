@@ -101,6 +101,7 @@ lammps_equil_thickness = params.get('lammps_equil_thickness', None)
 lammps_export_fixed_boundary = params.get('lammps_export_fixed_boundary', False)
 lammps_neutralize_dipole = params.get('lammps_neutralize_dipole', False)
 lammps_kill_stray_distance = params.get('lammps_kill_stray_distance', None)
+lammps_thermo_output = params.get('lammps_thermo_output', None)
 lammps_execution_mode = params.get('lammps_execution_mode', 'local')
 lammps_cluster_srun_cmd = params.get('lammps_cluster_srun_cmd', 'srun')
 lammps_cluster_lammps_cmd = params.get('lammps_cluster_lammps_cmd', 'lmp')
@@ -1270,6 +1271,7 @@ def run_anchor_cut_process():
                 'lammps_export_fixed_boundary': lammps_export_fixed_boundary,
                 'lammps_neutralize_dipole': lammps_neutralize_dipole,
                 'lammps_kill_stray_distance': lammps_kill_stray_distance,
+                'lammps_thermo_output': lammps_thermo_output,
                 'fe_min_coords': fe_min_coords,
                 'fe_max_coords': fe_max_coords,
                 'bridge_thickness': bridge_thickness,
