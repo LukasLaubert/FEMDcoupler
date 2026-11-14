@@ -35,7 +35,7 @@ def execute_fe_worker(json_file):
         sys.stdout.flush()
         if params.get('generate_logs', False) and params.get('output_file'):
             try:
-                base = os.path.splitext(params.get('output_file'))[0]
+                base = params.get('output_file')
                 log_path = params.get('output_file') + "_genFE.log"
                 setup_dir = base + ".setup"
                 
@@ -60,7 +60,7 @@ def execute_fe_worker(json_file):
 
         # --- Wait for LAMMPS preprocessing output before starting FE mesher ---
         if params.get('md_domains'):
-            base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+            base = os.path.abspath(params['output_file'])
             group_file = base + '_domains.json'
             fail_file = base + '_failed.txt'
             while not os.path.exists(group_file):
@@ -78,7 +78,7 @@ def execute_fe_worker(json_file):
         waits_externally = exec_mode in ('slurm', 'cluster', 'manual')
 
         if not params.get('md_domains') and needs_lammps_output and waits_externally:
-            output_file_base = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0]
+            output_file_base = os.path.abspath(params.get('output_file', ''))
             if do_post:
                 target_data_path = output_file_base + "_3bounTrunPostMin.data"
             elif do_equil:
@@ -114,7 +114,7 @@ def execute_fe_worker(json_file):
             fe_print("[FE] Starting Gmsh mesh creation...")
             r1 = subprocess.call([sys.executable, gmsh_script_abs, json_abs], cwd=output_dir)
         if r1 != 0: raise RuntimeError("Mesh creation failed with code {}.".format(r1))
-        mesh_out = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0] + '.inp'  # Abaqus can exit 0 after an internal error, so require the artifact
+        mesh_out = os.path.abspath(params.get('output_file', '')) + '.inp'  # Abaqus can exit 0 after an internal error, so require the artifact
         if not os.path.exists(mesh_out):
             raise RuntimeError("Mesh creation produced no {} ; aborting before merging.".format(mesh_out))
 
@@ -165,7 +165,7 @@ def run_md_domains(json_file):
     """Run independent MD workers and package their cluster jobs together."""
     with open(json_file) as f:
         params = json.load(f)
-    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+    base = os.path.abspath(params['output_file'])
     fail_file = base + '_failed.txt'
     # Ignore bounds left by a previous run; this run recomputes them
     if params.get('md_domains'):

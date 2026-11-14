@@ -102,7 +102,7 @@ if config_filename is None:
 with open(config_filename, 'r') as f:
     params = json.load(f)
 if params.get('md_domains') and not params.get('md_domain_bounds'):
-    group_file = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0] + '_domains.json'
+    group_file = os.path.abspath(params.get('output_file', '')) + '_domains.json'
     if os.path.exists(group_file):
         with open(group_file, 'r') as gf:
             geom = json.load(gf)
@@ -230,7 +230,7 @@ if params.get('md_domain_bounds'):
     lammps_file = None
 elif do_pre or do_post or do_equil:
     # Determine the expected processed file path
-    output_file_base = os.path.splitext(output_file)[0]
+    output_file_base = output_file
     
     if do_post:
         target_data_path = output_file_base + "_3bounTrunPostMin.data"

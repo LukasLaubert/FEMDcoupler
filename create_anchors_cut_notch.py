@@ -35,7 +35,7 @@ if params.get('md_domains'):
     domains = params['md_domains']
     if not 1 <= domain_index <= len(domains):
         raise ValueError('Domain index {} out of range (1..{}).'.format(domain_index, len(domains)))
-    base = os.path.splitext(os.path.abspath(params['output_file']))[0]
+    base = os.path.abspath(params['output_file'])
     params = dict(domains[domain_index - 1])
     params['output_file'] = '{}{}'.format(base, domain_index)
     params['extra_setup_folder'] = False

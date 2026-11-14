@@ -76,7 +76,7 @@ def find_inp_file(params):
     output_file = params.get('output_file')
     preferred_file = None
     if output_file:
-        base_name = os.path.splitext(output_file)[0]
+        base_name = output_file
         preferred_file = f"{base_name}.inp"
         if os.path.exists(preferred_file):
             return preferred_file, f"Using file from parameters: {preferred_file}"

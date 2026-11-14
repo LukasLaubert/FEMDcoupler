@@ -494,7 +494,7 @@ def run_femd_merger():
             if 'fe_min_coords' in params: params['fe_min_coords'] = [None if v is False else v for v in params['fe_min_coords']]
             if 'fe_max_coords' in params: params['fe_max_coords'] = [None if v is False else v for v in params['fe_max_coords']]
 
-            output_base = os.path.splitext(params['output_file'])[0]
+            output_base = params['output_file']
             domains = params.get('md_domains') or []
             # The group file provides this run's bounds; the saved config gets them after merge
             group_file = output_base + '_domains.json'
@@ -728,7 +728,7 @@ if __name__ == "__main__":
                 params_final = json.load(f)
             
             if params_final.get('extra_setup_folder', False):
-                output_base = os.path.splitext(params_final['output_file'])[0]
+                output_base = params_final['output_file']
                 setup_dir = output_base + ".setup"
                 
                 if not os.path.exists(setup_dir):

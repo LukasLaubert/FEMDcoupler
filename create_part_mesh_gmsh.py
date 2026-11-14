@@ -33,7 +33,7 @@ if not config_filename: raise IOError("No .json configuration file found.")
 
 with open(config_filename, 'r') as f: params = json.load(f)
 if params.get('md_domains') and not params.get('md_domain_bounds'):
-    group_file = os.path.splitext(os.path.abspath(params.get('output_file', '')))[0] + '_domains.json'
+    group_file = os.path.abspath(params.get('output_file', '')) + '_domains.json'
     if os.path.exists(group_file):
         with open(group_file, 'r') as gf: geom = json.load(gf)
         params['md_domain_bounds'] = geom.get('md_domain_bounds', [])
@@ -59,7 +59,7 @@ else:
     do_equil = bool(params.get('lammps_equilibration', False))
 
     if do_pre or do_post or do_equil:
-        target_data = os.path.splitext(output_file)[0] + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
+        target_data = output_file + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
         print("Waiting for preprocessed MD system results...")
         wait_start = time.time()
         while not os.path.exists(target_data):
