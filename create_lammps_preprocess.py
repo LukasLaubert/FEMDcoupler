@@ -17,6 +17,7 @@ import sys
 import shutil
 import time
 import glob
+import hashlib
 
 
 # ==============================================================================
@@ -821,9 +822,163 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
 
 
 # ==============================================================================
-# Main entry point
+# Preprocessing cache
 # ==============================================================================
+# Identical systems (same intermediate bytes, settings, potential) run LAMMPS once
+
+_PREPROCESS_CACHE_FIELDS = (
+    "lammps_units", "lammps_minimization", "lammps_min_style", "lammps_min_criteria",
+    "lammps_min_thickness", "lammps_equilibration", "lammps_equil_steps",
+    "lammps_equil_timestep", "lammps_equil_temp", "lammps_equil_damp",
+    "lammps_equil_thickness", "lammps_pressure_target", "lammps_fixed_boun_extension",
+    "lammps_export_fixed_boundary", "lammps_neutralize_dipole", "lammps_kill_stray_distance",
+    "fe_min_coords", "fe_max_coords", "bridge_thickness",
+)
+
+_CACHE_STALE = float(os.environ.get("FEMDCOUPLER_PREPROCESS_CACHE_STALE", 6 * 3600))
+
+
+def _preprocess_result_path(params, output_file_base):
+    mode = params.get('lammps_minimization', False)
+    if mode in ('post', 'dual'):
+        return output_file_base + "_3bounTrunPostMin.data"
+    if params.get('lammps_equilibration', False):
+        return output_file_base + "_2bounTrunEquil.data"
+    if mode in (True, 'pre'):
+        return output_file_base + "_1bounTrunPreMin.data"
+    raise ValueError("LAMMPS preprocessing was invoked without minimization or equilibration flags active.")
+
+
+def _cache_key(params, intermediate_data_path):
+    digest = hashlib.sha256()
+    with open(intermediate_data_path, "rb") as handle:
+        digest.update(handle.read())
+    digest.update(repr(sorted((name, params.get(name)) for name in _PREPROCESS_CACHE_FIELDS)).encode("utf-8"))
+    potential = params.get("lammps_potential_file")
+    for path in [potential] + _potential_dependency_files(potential):
+        if path and os.path.isfile(path):
+            with open(path, "rb") as handle:
+                digest.update(handle.read())
+    return digest.hexdigest()
+
+
+def _cache_paths(key):
+    root = os.environ.get("FEMDCOUPLER_PREPROCESS_CACHE_DIR") or os.path.join(os.getcwd(), "_preprocess_cache")
+    os.makedirs(root, exist_ok=True)
+    return tuple(os.path.join(root, key + ext) for ext in (".data", ".lock", ".failed"))
+
+
+def _remove(path):
+    """Delete a cache marker, tolerating races with other workers"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _write_cluster_handshake(params, output_file_base, key):
+    """Deduplicated domains still need their .ready marker for SLURM packaging"""
+    shared = params.get("lammps_cluster_dir")
+    if not shared or str(params.get("lammps_execution_mode", "")).lower() not in ("slurm", "cluster"):
+        return
+    folder = os.path.join(shared, os.path.basename(output_file_base))
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "DEDUPLICATED.txt"), "w") as handle:
+        handle.write("Reuses the preprocessing result of an identical MD system.\n")
+        handle.write("Cache key: {}\nNo LAMMPS job was created for this domain.\n".format(key))
+    with open(os.path.join(folder, ".ready"), "w") as handle:
+        handle.write("ready\n")
+
+
+def _cache_claim(paths, announce):
+    """Cached result path, or None when this process must compute it"""
+    data_path, lock_path, failed_path = paths
+    while True:
+        if os.path.isfile(data_path):
+            return data_path
+        try:
+            os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        else:
+            if os.path.isfile(data_path):
+                # Result published while we were taking the lock
+                _remove(lock_path)
+                return data_path
+            _remove(failed_path)
+            return None
+        if os.path.isfile(failed_path):
+            with open(failed_path) as handle:
+                raise RuntimeError("Identical MD preprocessing case failed in another worker: " + handle.read().strip())
+        try:
+            locked_for = time.time() - os.path.getmtime(lock_path)
+        except OSError:
+            continue
+        if locked_for > _CACHE_STALE:
+            _remove(lock_path)
+            continue
+        print("  [cache] Identical system is already being processed by another worker; reusing that "
+              "result instead of running LAMMPS again...", flush=True)
+        try:
+            announce()
+        except Exception as exc:
+            print("  [cache] WARNING: could not write the cluster handshake: {}".format(exc))
+        while not os.path.isfile(data_path):
+            if os.path.isfile(failed_path):
+                with open(failed_path) as handle:
+                    raise RuntimeError("Identical MD preprocessing case failed in another worker: " + handle.read().strip())
+            time.sleep(1)
+        return data_path
+
+
 def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
+    """LAMMPS preprocessing; identical systems reuse the first result"""
+    if str(os.environ.get("FEMDCOUPLER_PREPROCESS_CACHE", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base)
+
+    final_data_path = _preprocess_result_path(params, output_file_base)
+    try:
+        key = _cache_key(params, intermediate_data_path)
+        data_path, lock_path, failed_path = _cache_paths(key)
+    except (OSError, IOError) as exc:
+        print("  [cache] WARNING: cache unavailable ({}); running without deduplication.".format(exc))
+        return _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base)
+
+    if _cache_claim((data_path, lock_path, failed_path),
+                    lambda: _write_cluster_handshake(params, output_file_base, key)):
+        shutil.copy2(data_path, final_data_path)
+        _write_cluster_handshake(params, output_file_base, key)
+        with open(output_file_base + "_preprocess.in", "w") as handle:
+            handle.write(_generate_lammps_script(params, intermediate_data_path, output_file_base))
+        print("=" * 70)
+        print("  DEDUPLICATED: this MD system was already preprocessed with identical settings,")
+        print("  so the stored result is reused instead of running LAMMPS again.")
+        print("=" * 70, flush=True)
+        return final_data_path
+
+    try:
+        result = _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base)
+    except BaseException as exc:
+        try:
+            with open(failed_path, "w") as handle:
+                handle.write("{}: {}".format(type(exc).__name__, exc))
+        except OSError:
+            pass
+        _remove(lock_path)
+        raise
+    try:
+        shutil.copy2(result, data_path + ".tmp")
+        os.replace(data_path + ".tmp", data_path)
+    except OSError as exc:
+        print("  [cache] WARNING: could not store the result ({}); this run continues uncached.".format(exc))
+        _remove(data_path + ".tmp")
+    _remove(lock_path)
+    return result
+
+
+def _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base):
     """
     Runs the LAMMPS preprocessing (energy minimization and/or equilibration with optional bridge
     pressure compensation).

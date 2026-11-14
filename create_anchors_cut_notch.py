@@ -19,7 +19,8 @@ if not config_filename.endswith('.json'):
     config_filename += '.json'
 
 with open(config_filename, 'r') as f:
-    params = json.load(f)
+    _outer_params = json.load(f)
+params = _outer_params
 
 # A multi-domain run keeps one config per system. The runner passes the domain
 # index as a second argument; select that domain without writing a per-domain JSON.
@@ -40,6 +41,9 @@ if params.get('md_domains'):
     params['output_file'] = '{}{}'.format(base, domain_index)
     params['extra_setup_folder'] = False
     params['md_group_file'] = base + '_domains.json'
+    # Shared cluster folder handed down by the runner
+    if _outer_params.get('lammps_cluster_dir'):
+        params['lammps_cluster_dir'] = _outer_params['lammps_cluster_dir']
     params.pop('md_domains', None)
 
 fe_min_raw = params.get('fe_min_coords', params.get('domain_min_coords', [None, None, None]))

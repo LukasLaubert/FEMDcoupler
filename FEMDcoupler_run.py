@@ -169,6 +169,8 @@ def run_md_domains(json_file):
     fail_file = base + '_failed.txt'
     # Ignore bounds left by a previous run; this run recomputes them
     if params.get('md_domains'):
+        # All domains share one folder and one submit.sh
+        params['lammps_cluster_dir'] = base + '.cluster'
         for key in ('md_domain_bounds', 'md_fracture_domains', 'md_group_file'):
             params.pop(key, None)
         try:
@@ -213,11 +215,19 @@ def run_md_domains(json_file):
                 try: os.remove(os.path.join(cluster_dir, sub, '.ready'))
                 except OSError: pass
             submit = os.path.join(cluster_dir, 'submit.sh')
+            deduplicated = 0
             with open(submit, 'w', newline='\n') as f:
                 f.write('#!/bin/bash\nset -e\ncd "$(dirname "$0")"\n')
                 for sub, job, inp in jobs:
+                    if not os.path.isfile(os.path.join(cluster_dir, sub, job)):
+                        # Deduplicated domain: no job queued
+                        deduplicated += 1
+                        continue
                     f.write('(cd "{}" && sbatch "{}" "{}")\n'.format(sub, job, inp))
-            print('Cluster jobs ready in {}. Copy the entire folder to the cluster and run ./submit.sh.'.format(cluster_dir), flush=True)
+            ready_message = 'Cluster jobs ready in {}. Copy the entire folder to the cluster and run ./submit.sh.'.format(cluster_dir)
+            if deduplicated:
+                ready_message += ' {} of {} domain(s) reused an identical preprocessing result and run no separate job.'.format(deduplicated, len(jobs))
+            print(ready_message, flush=True)
         while not all(os.path.isfile(path) for path in bounds_files):
             if any(worker.poll() is not None for worker in workers):
                 raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
