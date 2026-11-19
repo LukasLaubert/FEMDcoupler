@@ -471,11 +471,92 @@ def _write_modified_lammps_file(output_filepath, data, new_atoms, new_bonds, new
                         f.write("\n".join(data.other_sections[section]) + "\n")
                     f.write("\n")
 
+# --- FE file-mode extent resolver (CAD file replaces numerics) ---
+try:
+    _string_types = basestring  # py2 kernel: JSON strings are unicode
+except NameError:
+    _string_types = str
+def _resolve_fe_extents(params):
+    dim = str(params.get('fe_dimensionality', 'auto')).lower()
+    if dim not in ('auto', '2d', '3d'):
+        raise ValueError("Invalid fe_dimensionality {!r}. Use 'auto', '2d' or '3d'.".format(params.get('fe_dimensionality')))
+    f_val = params.get('fe_model_file')
+    files = [f_val] if isinstance(f_val, _string_types) else (list(f_val) if f_val else [])
+    if not files:
+        umn = [None if v is False else v for v in params.get('fe_min_coords', [None, None, None])]
+        umx = [None if v is False else v for v in params.get('fe_max_coords', [None, None, None])]
+        if dim == 'auto':
+            if params.get('circular_burrito_radius') is not None:
+                params['fe_dimensionality'] = '2d'
+            else:
+                params['fe_dimensionality'] = '2d' if sum(1 for i in range(3) if umn[i] is None or umx[i] is None) == 1 else '3d'
+        return None, False
+    for f in files:
+        ext = os.path.splitext(f)[1].lower()
+        if ext in ('.msh', '.inp', '.obj', '.stl'):
+            raise ValueError('FE model file {!r} is a mesh, not CAD geometry. Provide the CAD model (.step/.stp, .iges/.igs).'.format(f))
+        if ext not in ('.step', '.stp', '.iges', '.igs'):
+            raise ValueError('FE model file {!r} has unsupported extension. Use CAD geometry (.step/.stp, .iges/.igs).'.format(f))
+        if not os.path.exists(f):
+            raise ValueError('FE model file not found: {!r}.'.format(f))
+    box = params.get('fe_model_bbox')
+    if box is None:
+        try:
+            import gmsh
+        except ImportError:
+            raise RuntimeError('fe_model_bbox missing: generate the config via FEMDcoupler_run.py or add the model bounding box [xlo,ylo,zlo,xhi,yhi,zhi].')
+        gmsh.initialize()
+        try:
+            gmsh.model.add('fe_bbox_probe')
+            boxes = []
+            for f in files:
+                for e in gmsh.model.occ.importShapes(os.path.abspath(f)):
+                    gmsh.model.occ.synchronize()
+                    boxes.append(gmsh.model.getBoundingBox(e[0], e[1]))
+            if not boxes:
+                raise ValueError('No importable geometry in FE model files.')
+            box = [min(b[0] for b in boxes), min(b[1] for b in boxes), min(b[2] for b in boxes), max(b[3] for b in boxes), max(b[4] for b in boxes), max(b[5] for b in boxes)]
+        finally:
+            gmsh.finalize()
+    lo, hi = list(box[:3]), list(box[3:])
+    t = max(float(params.get('tol', 1e-6)), 1e-9)
+    thin = [i for i in range(3) if hi[i] - lo[i] <= t]
+    if len(thin) > 1:
+        raise ValueError('FE model is degenerate in multiple axes; provide a planar or volumetric CAD model.')
+    thin_axis = thin[0] if thin else None
+    if params.get('circular_burrito_radius') is not None:
+        print('INFO: fe_model_file replaces numeric/burrito geometry; ignoring circular_burrito_radius.')
+        params['circular_burrito_radius'] = None
+    if thin_axis is not None:
+        if dim == '3d':
+            lo[thin_axis] = None
+            hi[thin_axis] = None
+            params['fe_dimensionality'] = '3d'
+        else:
+            lo[thin_axis] = False
+            hi[thin_axis] = False
+            params['fe_dimensionality'] = '2d'
+    elif dim == '2d':
+        raise ValueError('FE model is volumetric but fe_dimensionality is 2d; use 3d or auto.')
+    else:
+        params['fe_dimensionality'] = '3d'
+    _ex = params.get('fe_model_extrude_axis')
+    if _ex is not None:
+        if _ex not in (0, 1, 2):
+            raise ValueError('Invalid fe_model_extrude_axis {!r}. Must be 0, 1 or 2.'.format(_ex))
+        lo[_ex] = None
+        hi[_ex] = None
+        params['fe_dimensionality'] = '3d'
+    params['fe_min_coords'] = lo
+    params['fe_max_coords'] = hi
+    return (_ex if _ex is not None else thin_axis), True
+
 # --- Main Function ---
 def run_femd_merger():
     try:
         if len(sys.argv) > 1:
             with open(sys.argv[1], 'r') as f: params = json.load(f)
+            _thin_axis, _file_mode = _resolve_fe_extents(params)
             preview_mode = str(params.get('merged_visualization_types', 'joint'))
             if preview_mode not in PREVIEW_TYPE_MODES:
                 raise ValueError('merged_visualization_types={!r} is invalid; use one of {}.'.format(
@@ -787,6 +868,26 @@ if __name__ == "__main__":
                                 time.sleep(0.5)
                         if not moved:
                             print("  Warning: Could not move {}: {}".format(fpath, last_error))
+
+                _keep = []
+                _fm = params_final.get('fe_model_file')
+                _keep += [_fm] if isinstance(_fm, str) else list(_fm or [])
+                _lm = params_final.get('lammps_file')
+                _keep += [_lm] if isinstance(_lm, str) else list(_lm or [])
+                for _dom in params_final.get('md_domains') or []:
+                    _dl = _dom.get('lammps_file')
+                    if isinstance(_dl, str):
+                        _keep.append(_dl)
+                _seen = set()
+                for _src in _keep:
+                    _bn = os.path.basename(_src) if _src else None
+                    if not _src or not os.path.isfile(_src) or _bn in _seen:
+                        continue
+                    _seen.add(_bn)
+                    try:
+                        shutil.copy2(_src, os.path.join(setup_dir, _bn))
+                    except OSError as _e:
+                        print("  Warning: Could not retain input file {}: {}".format(_src, _e))
 
                 print("Setup files moved successfully.")
     except Exception as e:

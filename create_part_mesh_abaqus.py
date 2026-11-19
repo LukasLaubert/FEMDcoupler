@@ -111,6 +111,82 @@ if params.get('md_domains') and not params.get('md_domain_bounds'):
     else:
         raise RuntimeError('Multi-domain meshing requires domain bounds. Run via FEMDcoupler_run.py or provide md_domain_bounds.')
 
+# --- FE file-mode extent resolver (CAD file replaces numerics) ---
+try:
+    _string_types = basestring  # py2 kernel: JSON strings are unicode
+except NameError:
+    _string_types = str
+def _to_native_str(s):  # Abaqus kernel API rejects unicode kwargs
+    try:
+        if isinstance(s, unicode):
+            try:
+                return str(s)
+            except UnicodeEncodeError:
+                return s.encode(sys.getfilesystemencoding() or 'utf-8')
+    except NameError:
+        pass
+    return s
+def _resolve_fe_extents(params):
+    dim = str(params.get('fe_dimensionality', 'auto')).lower()
+    if dim not in ('auto', '2d', '3d'):
+        raise ValueError("Invalid fe_dimensionality {!r}. Use 'auto', '2d' or '3d'.".format(params.get('fe_dimensionality')))
+    f_val = params.get('fe_model_file')
+    files = [f_val] if isinstance(f_val, _string_types) else (list(f_val) if f_val else [])
+    if not files:
+        umn = [None if v is False else v for v in params.get('fe_min_coords', [None, None, None])]
+        umx = [None if v is False else v for v in params.get('fe_max_coords', [None, None, None])]
+        if dim == 'auto':
+            if params.get('circular_burrito_radius') is not None:
+                params['fe_dimensionality'] = '2d'
+            else:
+                params['fe_dimensionality'] = '2d' if sum(1 for i in range(3) if umn[i] is None or umx[i] is None) == 1 else '3d'
+        return None, False
+    for f in files:
+        ext = os.path.splitext(f)[1].lower()
+        if ext in ('.msh', '.inp', '.obj', '.stl'):
+            raise ValueError('FE model file {!r} is a mesh, not CAD geometry. Provide the CAD model (.step/.stp, .iges/.igs).'.format(f))
+        if ext not in ('.step', '.stp', '.iges', '.igs'):
+            raise ValueError('FE model file {!r} has unsupported extension. Use CAD geometry (.step/.stp, .iges/.igs).'.format(f))
+        if not os.path.exists(f):
+            raise ValueError('FE model file not found: {!r}.'.format(f))
+    box = params.get('fe_model_bbox')
+    if box is None:
+        raise RuntimeError('fe_model_bbox missing: generate the config via FEMDcoupler_run.py or add the model bounding box [xlo,ylo,zlo,xhi,yhi,zhi].')
+    lo, hi = list(box[:3]), list(box[3:])
+    t = max(float(params.get('tol', 1e-6)), 1e-9)
+    thin = [i for i in range(3) if hi[i] - lo[i] <= t]
+    if len(thin) > 1:
+        raise ValueError('FE model is degenerate in multiple axes; provide a planar or volumetric CAD model.')
+    thin_axis = thin[0] if thin else None
+    if params.get('circular_burrito_radius') is not None:
+        print('INFO: fe_model_file replaces numeric/burrito geometry; ignoring circular_burrito_radius.')
+        params['circular_burrito_radius'] = None
+    if thin_axis is not None:
+        if dim == '3d':
+            lo[thin_axis] = None
+            hi[thin_axis] = None
+            params['fe_dimensionality'] = '3d'
+        else:
+            lo[thin_axis] = False
+            hi[thin_axis] = False
+            params['fe_dimensionality'] = '2d'
+    elif dim == '2d':
+        raise ValueError('FE model is volumetric but fe_dimensionality is 2d; use 3d or auto.')
+    else:
+        params['fe_dimensionality'] = '3d'
+    _ex = params.get('fe_model_extrude_axis')
+    if _ex is not None:
+        if _ex not in (0, 1, 2):
+            raise ValueError('Invalid fe_model_extrude_axis {!r}. Must be 0, 1 or 2.'.format(_ex))
+        lo[_ex] = None
+        hi[_ex] = None
+        params['fe_dimensionality'] = '3d'
+    params['fe_min_coords'] = lo
+    params['fe_max_coords'] = hi
+    return (_ex if _ex is not None else thin_axis), True
+
+_thin_axis, _file_mode = _resolve_fe_extents(params)
+
 fe_min_coords = params['fe_min_coords']
 fe_max_coords = params['fe_max_coords']
 
@@ -197,7 +273,11 @@ for c in fe_min_coords + fe_max_coords:
     if c is not None and c is not False:
         max_abs_coord = max(max_abs_coord, abs(c))
 
-if max_abs_coord > 50000.0:
+if _file_mode and params.get('fe_model_bbox'):
+    max_abs_coord = max(max_abs_coord, max(abs(v) for v in params['fe_model_bbox']))
+    if max_abs_coord > 50000.0:
+        print("WARNING: FE model coordinates exceed the ACIS engine limit (~100000); Abaqus geometry operations may fail. Auto-scaling is not applied to imported CAD.")
+if max_abs_coord > 50000.0 and not _file_mode:
     scale_factor = 10000.0 / max_abs_coord
 
 if scale_factor != 1.0:
@@ -406,7 +486,7 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
 
         current_phys_partitions = [part_min_coord, part_max_coord]
 
-        if sectioning_param != 'csg':
+        if sectioning_param != 'csg' or _file_mode:  # imports always use datum sectioning: need MD/lammps planes to split the CAD solid into MD/FE cells
             if md_iface_min > part_min_coord + tol_calc and md_iface_min < part_max_coord - tol_calc:
                 current_phys_partitions.append(md_iface_min)
             if md_iface_max < part_max_coord - tol_calc and md_iface_max > part_min_coord + tol_calc:
@@ -623,6 +703,54 @@ def apply_partitions_to_part(part_obj, physical_partition_coords_dict, overall_b
     print("  Part '{}' has {} cells after partitioning.".format(part_obj.name, len(part_obj.cells)))
     if not part_obj.cells and all_datum_ids : raise RuntimeError("Partitioning resulted in zero cells for part '{}'.".format(part_obj.name))
 
+def _create_imported_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom):
+    if str(params.get('fe_dimensionality', '3d')).lower() == '2d':
+        raise ValueError('Planar CAD import with 2d is only supported by the Gmsh mesher; use mesher=gmsh or a volumetric CAD model.')
+    print("  Importing CAD FE model(s); skipping generated geometry.")
+    print("  Forcing 'datum' sectioning for imported CAD geometry.")
+    _model_files = [params['fe_model_file']] if isinstance(params['fe_model_file'], _string_types) else list(params['fe_model_file'])
+    _importer = getattr(model_obj, 'PartFromGeometryFile', None)
+    if _importer is None:
+        raise RuntimeError('This Abaqus version has no PartFromGeometryFile; use the Gmsh mesher for CAD files or a newer Abaqus.')
+    try:
+        import caeModules  # registers mdb.openStep/openIges on kernels where they are lazy
+    except Exception:
+        pass
+    _openers = {'.step': 'openStep', '.stp': 'openStep', '.iges': 'openIges', '.igs': 'openIges'}
+    _imported = []
+    part_name_str = _to_native_str(part_name_str)
+    for _f in _model_files:
+        _pname = '{}_cad{}'.format(part_name_str, len(_imported))
+        if _pname in model_obj.parts:
+            del model_obj.parts[_pname]
+        try:
+            _ext = os.path.splitext(_f)[1].lower()
+            _acis = getattr(mdb, _openers[_ext])(_to_native_str(os.path.abspath(_f)))
+            _importer(name=_pname, geometryFile=_acis, combine=False, dimensionality=THREE_D, type=DEFORMABLE_BODY)
+        except Exception as _e:
+            raise RuntimeError('Could not import CAD file {!r} into Abaqus (need STEP/IGES solid): {}'.format(_f, _e))
+        _imported.append(_pname)
+    if len(_imported) > 1:
+        _merged = part_name_str + '_merged'
+        if _merged in model_obj.parts:
+            del model_obj.parts[_merged]
+        a = model_obj.rootAssembly
+        _insts = []
+        for _pn in _imported:
+            _in = _pn + '_inst'
+            if _in in a.instances:
+                del a.instances[_in]
+            _insts.append(a.Instance(name=_in, part=model_obj.parts[_pn], dependent=ON))
+        a.InstanceFromBooleanMerge(name=_merged, instances=tuple(_insts), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
+        part_obj = model_obj.parts[_merged]
+    else:
+        part_obj = model_obj.parts[_imported[0]]
+        if part_obj.name != part_name_str:
+            model_obj.parts.changeKey(fromName=part_obj.name, toName=part_name_str)
+            part_obj = model_obj.parts[part_name_str]
+    apply_partitions_to_part(part_obj, physical_partition_coords_dict, overall_bounds_dict, tol_geom)
+    return part_obj
+
 def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom, lammps_box_orig, md_interface_bounds):
     print("\nCreating Abaqus part '{}'...".format(part_name_str))
     
@@ -633,6 +761,9 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
 
     if sectioning == 'csg' and fe_element_shape == 'hex':
         raise ValueError("Abaqus Hex (Sweep) meshing requires 'datum' sectioning. 'CSG' sectioning creates non-sweepable hollow volumes and is only compatible with 'tet' elements.")
+
+    if _file_mode:
+        return _create_imported_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom)
 
     base_name = part_name_str
     if sectioning == 'csg':
@@ -1151,6 +1282,18 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
     # --- ROBUST CLASSIFICATION LOOP ---
     for item_to_classify in items_to_classify:
         point_inside = item_to_classify.pointOn[0]
+        if _file_mode:  # imported solids are fat cells; pointOn sits on the surface, so use the vertex centroid
+            try:
+                _vpts = [part_obj.vertices[_vi].pointOn[0] for _vi in item_to_classify.getVertices()]
+                if _vpts:
+                    _cx = _cy = _cz = 0.0
+                    for _vp in _vpts:
+                        _cx += _vp[0]
+                        _cy += _vp[1]
+                        _cz += _vp[2]
+                    point_inside = (_cx / len(_vpts), _cy / len(_vpts), _cz / len(_vpts))
+            except Exception:
+                pass
         
         if is_2d:
             ax_chars = ['x', 'y', 'z']
@@ -1278,6 +1421,7 @@ def create_bd_geometry_set(part_obj, lammps_original_box_bounds, tol_set):
     # Overwrite the old FE set with new FE set
     if 'FE' in part_obj.sets:
         del part_obj.sets['FE']
+
         
     if fe_items:
         if is_2d: part_obj.Set(faces=part_module.FaceArray(faces=fe_items), name='FE')
@@ -1286,6 +1430,261 @@ def create_bd_geometry_set(part_obj, lammps_original_box_bounds, tol_set):
     else:
         print("  No remaining items for the 'FE' set.")
 
+
+def split_bridge_sets_from_mesh(part_obj, tol_bd):
+    # Derive MD(core)/BD(ring)/FE(outer) sets from mesh centroids for fat CSG cells without BD
+    print("\nDeriving core/bridge element sets from the mesh...")
+    if not params.get('bridge_cellset', True):
+        print("  bridge_cellset is off; BD stays merged into FE.")
+        return
+    _boxes = list(globals().get('md_boxes', []))
+    _cores = list(globals().get('md_cores', []))
+    if not _boxes:
+        print("  No MD domain boxes known; skipping.")
+        return
+    _is2d = fe_dimensionality == '2d'
+    _axes = [i for i in range(3) if not _is2d or i != dropped_axis]
+    def _set_labels(_bs):
+        _out = set()
+        for _kind in ('elements', 'cells', 'faces'):
+            try:
+                _its = list(getattr(_bs, _kind))
+            except Exception:
+                continue
+            for _it in _its:
+                try:
+                    _els = [_it] if _kind == 'elements' else list(_it.getElements())
+                except Exception:
+                    continue
+                for _e in _els:
+                    try:
+                        _out.add(_e.label)
+                    except Exception:
+                        pass
+        return _out
+    def _inside(_pt, _b):
+        for _k in _axes:
+            _ax = 'xyz'[_k]
+            if not (_b[_ax + 'lo'] - tol_bd <= _pt[_k] <= _b[_ax + 'hi'] + tol_bd):
+                return False
+        return True
+    def _elb_centroid(_e):
+        try:
+            _nds = _e.getNodes()
+            if not _nds:
+                return None
+            _sx = _sy = _sz = 0.0
+            for _nd in _nds:
+                _co = _nd.coordinates
+                _sx += _co[0]
+                _sy += _co[1]
+                _sz += _co[2]
+            return ((_sx / len(_nds)), (_sy / len(_nds)), (_sz / len(_nds)))
+        except Exception:
+            return None
+    _freed = set()
+    def _bd_is_broken(_set_name, _box):
+        _lbs = _set_labels(part_obj.sets[_set_name])
+        if not _lbs:
+            return True
+        _n = _n_in = 0
+        for _lb in _lbs:
+            _e = _all.get(_lb)
+            _c = _elb_centroid(_e) if _e is not None else None
+            if _c is None:
+                continue
+            _n += 1
+            _pt = (_c[0], _c[1], _c[2])
+            if _inside(_pt, _box):
+                _n_in += 1
+            _deep = True
+            for _k in _axes:
+                _ax = 'xyz'[_k]
+                if not (_box[_ax + 'lo'] + bridge_thickness < _c[_k] < _box[_ax + 'hi'] - bridge_thickness):
+                    _deep = False
+                    break
+            if _deep:
+                return True
+        if not _n:
+            return True
+        return (_n_in / float(_n)) < 0.5
+    _all = {}
+    _check_bd = not params.get('md_remove_shape')
+    if _check_bd:
+        try:
+            _all = dict((_e.label, _e) for _e in part_obj.elements)
+        except Exception:
+            _all = {}
+    _md_missing = set()
+    for _i, _box in enumerate(_boxes):
+        _mn = _domain_set_name('MD', _i)
+        if _mn in part_obj.sets:
+            _s = part_obj.sets[_mn]
+            if _s.elements or _s.cells or _s.faces:
+                continue
+        _md_missing.add(_i)
+    _todo = []
+    for _i, _box in enumerate(_boxes):
+        _nm = _domain_set_name('BD', _i)
+        if _nm in part_obj.sets:
+            if _i not in _md_missing:
+                _s = part_obj.sets[_nm]
+                if _s.elements or _s.cells or _s.faces:
+                    if _check_bd and _bd_is_broken(_nm, _box):
+                        _freed |= _set_labels(_s)
+                        del part_obj.sets[_nm]
+                    else:
+                        continue
+                else:
+                    del part_obj.sets[_nm]
+            else:
+                _freed |= _set_labels(part_obj.sets[_nm])
+                del part_obj.sets[_nm]
+        _todo.append((_i, _nm, _box))
+    _md_todo = []
+    for _i, _box in enumerate(_boxes):
+        if _i not in _md_missing:
+            continue
+        _mn = _domain_set_name('MD', _i)
+        if _mn in part_obj.sets:
+            del part_obj.sets[_mn]
+        _md_todo.append((_i, _mn, _cores[_i] if _i < len(_cores) else _box))
+    if not _todo and not _md_todo:
+        print("  All BD and MD sets already present.")
+        return
+    _cent, _md_labels, _md_init, _fe_labels = {}, {}, {}, set()
+    for _i, _box in enumerate(_boxes):
+        _mn = _domain_set_name('MD', _i)
+        _md_labels[_mn] = set()
+        if _mn not in part_obj.sets:
+            continue
+        for _e in part_obj.sets[_mn].elements:
+            try:
+                _nds = _e.getNodes()
+                if not _nds:
+                    continue
+                _sx = _sy = _sz = 0.0
+                for _nd in _nds:
+                    _co = _nd.coordinates
+                    _sx += _co[0]
+                    _sy += _co[1]
+                    _sz += _co[2]
+                _n = len(_nds)
+                _cent[_e.label] = ((_sx / _n), (_sy / _n), (_sz / _n), _mn)
+                _md_labels[_mn].add(_e.label)
+                _md_init[_mn] = _md_init.get(_mn, 0) + 1
+            except Exception:
+                continue
+    if 'FE' in part_obj.sets:
+        for _e in part_obj.sets['FE'].elements:
+            try:
+                _nds = _e.getNodes()
+                if not _nds:
+                    continue
+                _sx = _sy = _sz = 0.0
+                for _nd in _nds:
+                    _co = _nd.coordinates
+                    _sx += _co[0]
+                    _sy += _co[1]
+                    _sz += _co[2]
+                _n = len(_nds)
+                _cent[_e.label] = ((_sx / _n), (_sy / _n), (_sz / _n), 'FE')
+                _fe_labels.add(_e.label)
+            except Exception:
+                continue
+    if _freed:
+        try:
+            _all = dict((_e.label, _e) for _e in part_obj.elements)
+        except Exception:
+            _all = {}
+        for _lb in sorted(_freed):
+            if _lb in _cent:
+                continue
+            _c = _elb_centroid(_all.get(_lb)) if _lb in _all else None
+            if _c is None:
+                continue
+            _cent[_lb] = (_c[0], _c[1], _c[2], 'FE')
+            _fe_labels.add(_lb)
+    if not _cent:
+        print("  Could not read element centroids; skipping.")
+        return
+    _bd_pick = dict((_nm, []) for (_i, _nm, _box) in _todo)
+    for _lb, (_cx, _cy, _cz, _src) in _cent.items():
+        _pt = (_cx, _cy, _cz)
+        if any(_inside(_pt, _c) for _c in _cores):
+            continue
+        for (_i, _nm, _box) in _todo:
+            if _inside(_pt, _box):
+                _bd_pick[_nm].append(_lb)
+                break
+    _made = False
+    _claimed = set(_lb for _ls in _bd_pick.values() for _lb in _ls)
+    for _sn in list(part_obj.sets.keys()):
+        if _sn == 'BD' or (_sn.startswith('BD') and _sn[2:].isdigit()):
+            _claimed |= _set_labels(part_obj.sets[_sn])
+    for (_i, _mn, _cb) in _md_todo:
+        _pick = sorted(_lb for _lb, (_cx, _cy, _cz, _src) in _cent.items() if _src == 'FE' and _lb not in _claimed and _inside((_cx, _cy, _cz), _cb))
+        if not _pick:
+            print("  No core elements inside domain box; skipping MD set '{}'.".format(_mn))
+            continue
+        part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(_pick)), name=_mn)
+        print("  Created element set '{}' ({} elements).".format(_mn, len(_pick)))
+        _claimed.update(_pick)
+        for _lb in _pick:
+            _fe_labels.discard(_lb)
+        _md_labels[_mn] = set(_pick)
+        _md_init[_mn] = len(_pick)
+        _made = True
+    for (_i, _nm, _box) in _todo:
+        if not _bd_pick[_nm]:
+            print("  No bridge elements inside domain box; skipping BD set '{}'.".format(_nm))
+            continue
+        part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(_bd_pick[_nm])), name=_nm)
+        print("  Created element set '{}' ({} elements).".format(_nm, len(_bd_pick[_nm])))
+        for _lb in _bd_pick[_nm]:
+            _fe_labels.discard(_lb)
+            for _s in _md_labels:
+                _md_labels[_s].discard(_lb)
+        _made = True
+    if _made:
+        if 'FE' in part_obj.sets:
+            del part_obj.sets['FE']
+        if _fe_labels:
+            part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(sorted(_fe_labels))), name='FE')
+            print("  Recreated element set 'FE' ({} elements).".format(len(_fe_labels)))
+        for _mn, _lbs in _md_labels.items():
+            if _lbs and len(_lbs) < _md_init.get(_mn, 0) and _mn in part_obj.sets:
+                del part_obj.sets[_mn]
+                part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(sorted(_lbs))), name=_mn)
+                print("  Recreated element set '{}' ({} elements).".format(_mn, len(_lbs)))
+
+
+def _split_connected(items, _adj):
+    _items = list(items)
+    if len(_items) < 2:
+        return [_items] if _items else []
+    _adjmap = {}
+    for _it in _items:
+        try:
+            _adjmap[_it.index] = set(_adj(_it))
+        except Exception:
+            _adjmap[_it.index] = set()
+    _parent = dict((_it.index, _it.index) for _it in _items)
+    def _find(a):
+        while _parent[a] != a:
+            _parent[a] = _parent[_parent[a]]
+            a = _parent[a]
+        return a
+    for _i, _fa in enumerate(_items):
+        for _fb in _items[_i + 1:]:
+            if _adjmap[_fa.index] & _adjmap[_fb.index]:
+                _ra, _rb = _find(_fa.index), _find(_fb.index)
+                if _ra != _rb:
+                    _parent[_ra] = _rb
+    _groups = {}
+    for _it in _items:
+        _groups.setdefault(_find(_it.index), []).append(_it)
+    return [sorted(_g, key=lambda _x: _x.index) for _g in sorted(_groups.values(), key=lambda _g: min(_x.index for _x in _g))]
 
 def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_bounds, tol_boun):
     if fe_dimensionality == '2d':
@@ -1326,6 +1725,7 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
             if len(filtered_list) == len(edges_sequence): return edges_sequence
             return part_module.EdgeArray(edges=filtered_list)
 
+        _boun_groups_2d = {}
         for set_name, (key_min, val_min, key_max, val_max) in boundary_defs.items():
             if set_name in part_obj.sets: del part_obj.sets[set_name]
             kwargs = {'xMin': overall_bounds_part[ax1_char+'_min'] - tol_boun, 'xMax': overall_bounds_part[ax1_char+'_max'] + tol_boun,
@@ -1337,12 +1737,29 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
             edges_found = get_filtered_edges(edges_found)
             
             if edges_found and len(edges_found) > 0:
-                part_obj.Set(edges=edges_found, name=set_name)
-                print("  Created Part set '{}' ({} edges)".format(set_name, len(edges_found)))
-                edge_alias = set_name.replace('BOUN_', 'EDGE_')
-                if edge_alias in part_obj.sets: del part_obj.sets[edge_alias]
-                part_obj.Set(edges=edges_found, name=edge_alias)
-                print("  Created Part set '{}' ({} edges, alias of {})".format(edge_alias, len(edges_found), set_name))
+                _groups = _split_connected(list(edges_found), lambda _e: _e.getVertices())
+                _ax = set_name[5]
+                _side = set_name[6:]
+                _names = [set_name] if len(_groups) == 1 else ['BOUN_{}{}{}'.format(_ax, _side, _k) for _k in range(1, len(_groups) + 1)]
+                for _nm, _ge in zip(_names, _groups):
+                    if _nm in part_obj.sets: del part_obj.sets[_nm]
+                    part_obj.Set(edges=part_module.EdgeArray(edges=list(_ge)), name=_nm)
+                    print("  Created Part set '{}' ({} edges)".format(_nm, len(_ge)))
+                    _eal = _nm.replace('BOUN_', 'EDGE_')
+                    if _eal in part_obj.sets: del part_obj.sets[_eal]
+                    part_obj.Set(edges=part_module.EdgeArray(edges=list(_ge)), name=_eal)
+                    print("  Created Part set '{}' ({} edges, alias of {})".format(_eal, len(_ge), _nm))
+                    _boun_groups_2d.setdefault((_ax, _side), []).append((_nm, _ge))
+                if len(_groups) > 1:
+                    _uname = 'BOUN_{}{}'.format(_ax, _side)
+                    if _uname in part_obj.sets: del part_obj.sets[_uname]
+                    _alle = [_e for _nm, _ge in _boun_groups_2d[(_ax, _side)] for _e in _ge]
+                    part_obj.Set(edges=part_module.EdgeArray(edges=list(_alle)), name=_uname)
+                    print("  Created Part set '{}' ({} edges, union)".format(_uname, len(_alle)))
+                    _ueal = _uname.replace('BOUN_', 'EDGE_')
+                    if _ueal in part_obj.sets: del part_obj.sets[_ueal]
+                    part_obj.Set(edges=part_module.EdgeArray(edges=list(_alle)), name=_ueal)
+                    print("  Created Part set '{}' ({} edges, alias of {})".format(_ueal, len(_alle), _uname))
             else:
                 print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
         allowed_vert_indices = set()
@@ -1356,21 +1773,37 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
                 except Exception: pass
         for _s1, _v1 in (('lo', boun_min1), ('hi', boun_max1)):
             for _s2, _v2 in (('lo', boun_min2), ('hi', boun_max2)):
-                _vname = 'VERT_{}{}_{}{}'.format(ax1_char, _s1, ax2_char, _s2)
-                if _vname in part_obj.sets: del part_obj.sets[_vname]
-                _verts_found = part_obj.vertices.getByBoundingBox(xMin=_v1 - tol_boun, xMax=_v1 + tol_boun,
-                                                                  yMin=_v2 - tol_boun, yMax=_v2 + tol_boun,
-                                                                  zMin=-tol_boun, zMax=tol_boun)
-                _final = []
-                if _verts_found:
-                    for _v in _verts_found:
-                        if not allowed_vert_indices or _v.index in allowed_vert_indices:
-                            _final.append(_v)
-                if _final:
-                    part_obj.Set(vertices=part_module.VertexArray(vertices=_final), name=_vname)
-                    print("  Created Part set '{}' ({} vertices)".format(_vname, len(_final)))
-                else:
-                    print("  WARNING: No vertices for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_vname))
+                _e1 = _boun_groups_2d.get((ax1_char, _s1), [])
+                _e2 = _boun_groups_2d.get((ax2_char, _s2), [])
+                if not _e1 or not _e2:
+                    continue
+                for _n1, _g1 in _e1:
+                    _s1v = set()
+                    for _e in _g1:
+                        try:
+                            for _vi in _e.getVertices(): _s1v.add(_vi)
+                        except Exception: pass
+                    for _n2, _g2 in _e2:
+                        _s2v = set()
+                        for _e in _g2:
+                            try:
+                                for _vi in _e.getVertices(): _s2v.add(_vi)
+                            except Exception: pass
+                        _verts_found = part_obj.vertices.getByBoundingBox(xMin=_v1 - tol_boun, xMax=_v1 + tol_boun,
+                                                                          yMin=_v2 - tol_boun, yMax=_v2 + tol_boun,
+                                                                          zMin=-tol_boun, zMax=tol_boun)
+                        _final = []
+                        if _verts_found:
+                            for _v in _verts_found:
+                                if (not allowed_vert_indices or _v.index in allowed_vert_indices) and _v.index in _s1v and _v.index in _s2v:
+                                    _final.append(_v)
+                        _vname = 'VERT_{}_{}'.format(_n1.replace('BOUN_', ''), _n2.replace('BOUN_', ''))
+                        if _vname in part_obj.sets: del part_obj.sets[_vname]
+                        if _final:
+                            part_obj.Set(vertices=part_module.VertexArray(vertices=_final), name=_vname)
+                            print("  Created Part set '{}' ({} vertices)".format(_vname, len(_final)))
+                        else:
+                            print("  WARNING: No vertices for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_vname))
         return
 
     # --- 3D IMPLEMENTATION ---
@@ -1459,6 +1892,7 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
         y_min_search, y_max_search = overall_bounds_part['y_min'], overall_bounds_part['y_max']
         z_min_search, z_max_search = overall_bounds_part['z_min'], overall_bounds_part['z_max']
 
+        _boun_groups = {}
         boundary_defs = {'BOUN_xlo': ('xMin', x_min_boun), 'BOUN_xhi': ('xMax', x_max_boun),
                          'BOUN_ylo': ('yMin', y_min_boun), 'BOUN_yhi': ('yMax', y_max_boun),
                          'BOUN_zlo': ('zMin', z_min_boun), 'BOUN_zhi': ('zMax', z_max_boun)}
@@ -1480,21 +1914,37 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
                                                               yMin=y_min_search-tol_boun, yMax=y_max_search+tol_boun)
 
             faces_found = get_filtered_faces(faces_found)
-
-            if faces_found and len(faces_found) > 0:
-                part_obj.Set(faces=faces_found, name=set_name)
-                print("  Created Part set '{}' ({} faces)".format(set_name, len(faces_found)))
-            else:
+            _groups = _split_connected(list(faces_found) if faces_found else [], lambda _f: _f.getEdges())
+            if not _groups:
                 print("  WARNING: No faces for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(set_name))
-        for _bname in list(boundary_defs.keys()):
-            if _bname in part_obj.sets:
-                _sname = _bname.replace('BOUN_', 'SURF_')
+                continue
+            _ax = set_name[5]
+            _side = set_name[6:]
+            _names = [set_name] if len(_groups) == 1 else ['BOUN_{}{}{}'.format(_ax, _side, _k) for _k in range(1, len(_groups) + 1)]
+            for _nm, _gf in zip(_names, _groups):
+                if _nm in part_obj.sets: del part_obj.sets[_nm]
+                part_obj.Set(faces=part_module.FaceArray(faces=list(_gf)), name=_nm)
+                print("  Created Part set '{}' ({} faces)".format(_nm, len(_gf)))
+                _boun_groups.setdefault((_ax, _side), []).append((_nm, _gf))
+        for (_ax, _side), _gl in sorted(_boun_groups.items()):
+            for _nm, _gf in _gl:
+                _sname = _nm.replace('BOUN_', 'SURF_')
                 if _sname in part_obj.sets: del part_obj.sets[_sname]
                 try:
-                    part_obj.Set(faces=part_obj.sets[_bname].faces, name=_sname)
-                    print("  Created Part set '{}' (alias of {})".format(_sname, _bname))
+                    part_obj.Set(faces=part_module.FaceArray(faces=list(_gf)), name=_sname)
+                    print("  Created Part set '{}' (alias of {})".format(_sname, _nm))
                 except Exception as _e:
                     print("  WARNING: Could not create SURF alias '{}': {}".format(_sname, _e))
+            if len(_gl) > 1:
+                _uname = 'BOUN_{}{}'.format(_ax, _side)
+                if _uname in part_obj.sets: del part_obj.sets[_uname]
+                _allf = [_f for _nm, _gf in _gl for _f in _gf]
+                part_obj.Set(faces=part_module.FaceArray(faces=list(_allf)), name=_uname)
+                print("  Created Part set '{}' ({} faces, union)".format(_uname, len(_allf)))
+                _usname = _uname.replace('BOUN_', 'SURF_')
+                if _usname in part_obj.sets: del part_obj.sets[_usname]
+                part_obj.Set(faces=part_module.FaceArray(faces=list(_allf)), name=_usname)
+                print("  Created Part set '{}' (alias of {})".format(_usname, _uname))
         _allowed_edge_indices = set()
         for _bn in list(part_obj.sets.keys()):
             if _bn.startswith('BOUN_') or _bn.startswith('SURF_'):
@@ -1515,64 +1965,98 @@ def create_part_outer_boundary_sets(part_obj, overall_bounds_part, boun_set_boun
         _svals = {'x_min': x_min_search, 'x_max': x_max_search, 'y_min': y_min_search, 'y_max': y_max_search, 'z_min': z_min_search, 'z_max': z_max_search}
         _kept_edge_vert_indices = set()
         for (_a, _sa, _b, _sb) in _edge_defs:
-            _ename = 'EDGE_{}{}_{}{}'.format(_a, _sa, _b, _sb)
-            if _ename in part_obj.sets: del part_obj.sets[_ename]
-            _kwargs = {'xMin': _svals['x_min'] - tol_boun, 'xMax': _svals['x_max'] + tol_boun,
-                       'yMin': _svals['y_min'] - tol_boun, 'yMax': _svals['y_max'] + tol_boun,
-                       'zMin': _svals['z_min'] - tol_boun, 'zMax': _svals['z_max'] + tol_boun}
-            _kwargs[_a + 'Min'] = _bvals[_a + _sa] - tol_boun
-            _kwargs[_a + 'Max'] = _bvals[_a + _sa] + tol_boun
-            _kwargs[_b + 'Min'] = _bvals[_b + _sb] - tol_boun
-            _kwargs[_b + 'Max'] = _bvals[_b + _sb] + tol_boun
-            try:
-                _edges_found = part_obj.edges.getByBoundingBox(**_kwargs)
-            except Exception as _e:
-                print("  WARNING: getByBoundingBox failed for '{}': {}".format(_ename, _e))
+            _ea = _boun_groups.get((_a, _sa), [])
+            _eb = _boun_groups.get((_b, _sb), [])
+            if not _ea or not _eb:
                 continue
-            _final = []
-            if _edges_found:
-                for _e in _edges_found:
-                    if not _allowed_edge_indices or _e.index in _allowed_edge_indices:
-                        _final.append(_e)
-            if _final:
-                try:
-                    part_obj.Set(edges=part_module.EdgeArray(edges=_final), name=_ename)
-                except Exception:
-                    part_obj.Set(edges=_final, name=_ename)
-                print("  Created Part set '{}' ({} edges)".format(_ename, len(_final)))
-                try:
-                    for _e in _final:
+            for _na, _ga in _ea:
+                _edges_a = set()
+                for _f in _ga:
+                    try:
+                        _edges_a.update(_f.getEdges())
+                    except Exception: pass
+                for _nb, _gb in _eb:
+                    _edges_b = set()
+                    for _f in _gb:
                         try:
-                            for _vi in _e.getVertices(): _kept_edge_vert_indices.add(_vi)
+                            _edges_b.update(_f.getEdges())
                         except Exception: pass
-                except Exception: pass
-            else:
-                print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_ename))
+                    _ename = 'EDGE_{}_{}'.format(_na.replace('BOUN_', ''), _nb.replace('BOUN_', ''))
+                    if _ename in part_obj.sets: del part_obj.sets[_ename]
+                    _kwargs = {'xMin': _svals['x_min'] - tol_boun, 'xMax': _svals['x_max'] + tol_boun,
+                               'yMin': _svals['y_min'] - tol_boun, 'yMax': _svals['y_max'] + tol_boun,
+                               'zMin': _svals['z_min'] - tol_boun, 'zMax': _svals['z_max'] + tol_boun}
+                    _kwargs[_a + 'Min'] = _bvals[_a + _sa] - tol_boun
+                    _kwargs[_a + 'Max'] = _bvals[_a + _sa] + tol_boun
+                    _kwargs[_b + 'Min'] = _bvals[_b + _sb] - tol_boun
+                    _kwargs[_b + 'Max'] = _bvals[_b + _sb] + tol_boun
+                    try:
+                        _edges_found = part_obj.edges.getByBoundingBox(**_kwargs)
+                    except Exception as _e:
+                        print("  WARNING: getByBoundingBox failed for '{}': {}".format(_ename, _e))
+                        continue
+                    _shared = _edges_a & _edges_b
+                    _final = []
+                    if _edges_found:
+                        for _e in _edges_found:
+                            if _e.index in _shared and (not _allowed_edge_indices or _e.index in _allowed_edge_indices):
+                                _final.append(_e)
+                    if _final:
+                        try:
+                            part_obj.Set(edges=part_module.EdgeArray(edges=_final), name=_ename)
+                        except Exception:
+                            part_obj.Set(edges=_final, name=_ename)
+                        print("  Created Part set '{}' ({} edges)".format(_ename, len(_final)))
+                        try:
+                            for _e in _final:
+                                try:
+                                    for _vi in _e.getVertices(): _kept_edge_vert_indices.add(_vi)
+                                except Exception: pass
+                        except Exception: pass
+                    else:
+                        print("  WARNING: No edges for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_ename))
         for _sx in ('lo', 'hi'):
             for _sy in ('lo', 'hi'):
                 for _sz in ('lo', 'hi'):
-                    _vname = 'VERT_x{}_y{}_z{}'.format(_sx, _sy, _sz)
-                    if _vname in part_obj.sets: del part_obj.sets[_vname]
                     try:
                         _verts_found = part_obj.vertices.getByBoundingBox(xMin=_bvals['x' + _sx] - tol_boun, xMax=_bvals['x' + _sx] + tol_boun,
                                                                           yMin=_bvals['y' + _sy] - tol_boun, yMax=_bvals['y' + _sy] + tol_boun,
                                                                           zMin=_bvals['z' + _sz] - tol_boun, zMax=_bvals['z' + _sz] + tol_boun)
                     except Exception as _e:
-                        print("  WARNING: getByBoundingBox failed for '{}': {}".format(_vname, _e))
+                        print("  WARNING: getByBoundingBox failed for corner '{}{}{}': {}".format(_sx, _sy, _sz, _e))
                         continue
                     _vfinal = []
                     if _verts_found:
                         for _v in _verts_found:
                             if not _kept_edge_vert_indices or _v.index in _kept_edge_vert_indices:
                                 _vfinal.append(_v)
-                    if _vfinal:
-                        try:
-                            part_obj.Set(vertices=part_module.VertexArray(vertices=_vfinal), name=_vname)
-                        except Exception:
-                            part_obj.Set(vertices=_vfinal, name=_vname)
-                        print("  Created Part set '{}' ({} vertices)".format(_vname, len(_vfinal)))
-                    else:
-                        print("  WARNING: No vertices for Part set '{}' (possibly due to PAD exclusion). Skipping creation.".format(_vname))
+                    if not _vfinal:
+                        print("  WARNING: No vertices for corner '{}{}{}' (possibly due to PAD exclusion). Skipping creation.".format(_sx, _sy, _sz))
+                        continue
+                    _parts = []
+                    for _a, _s in (('x', _sx), ('y', _sy), ('z', _sz)):
+                        _groups = _boun_groups.get((_a, _s), [])
+                        if len(_groups) <= 1:
+                            _parts.append('{}{}'.format(_a, _s))
+                            continue
+                        _hit = None
+                        for _gn, _gf in _groups:
+                            _gverts = set()
+                            for _f in _gf:
+                                try:
+                                    for _vi in _f.getVertices(): _gverts.add(_vi)
+                                except Exception: pass
+                            if any(_v.index in _gverts for _v in _vfinal):
+                                _hit = _gn
+                                break
+                        _parts.append(_hit.replace('BOUN_', '') if _hit else '{}{}'.format(_a, _s))
+                    _vname = 'VERT_' + '_'.join(_parts)
+                    if _vname in part_obj.sets: del part_obj.sets[_vname]
+                    try:
+                        part_obj.Set(vertices=part_module.VertexArray(vertices=_vfinal), name=_vname)
+                    except Exception:
+                        part_obj.Set(vertices=_vfinal, name=_vname)
+                    print("  Created Part set '{}' ({} vertices)".format(_vname, len(_vfinal)))
 
 
 def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds, boun_set_bounds, tol_boun):
@@ -1590,8 +2074,31 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
         
         # Must be a subset of an existing BOUN_*/SURF_*/EDGE_*/VERT_* set
         if boun_name_key not in part_obj.sets:
-            print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
-            continue
+            _children = sorted([n for n in part_obj.sets.keys() if n.startswith(boun_name_key) and str(n[len(boun_name_key):]).isdigit()])
+            if not _children:
+                print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
+                continue
+            _uf, _ue, _uv = [], [], []
+            for _cn in _children:
+                try:
+                    for _f in part_obj.sets[_cn].faces: _uf.append(_f)
+                except Exception: pass
+                try:
+                    for _e in part_obj.sets[_cn].edges: _ue.append(_e)
+                except Exception: pass
+                try:
+                    for _v in part_obj.sets[_cn].vertices: _uv.append(_v)
+                except Exception: pass
+            try:
+                if _uf: part_obj.Set(faces=part_module.FaceArray(faces=list(_uf)), name=boun_name_key)
+                elif _ue: part_obj.Set(edges=part_module.EdgeArray(edges=list(_ue)), name=boun_name_key)
+                elif _uv: part_obj.Set(vertices=part_module.VertexArray(vertices=list(_uv)), name=boun_name_key)
+                else:
+                    print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
+                    continue
+            except Exception:
+                print("  WARNING: Parent set '{}' not found. Cannot create custom set '{}'.".format(boun_name_key, set_name))
+                continue
 
         # Partition boundary geometry for tet mode (face-local, no bulk slicing)
         if fe_element_shape == 'tet' or is_2d:
@@ -2128,8 +2635,9 @@ def run_meshing_process():
         # Fallback if the name becomes empty or invalid
         if not safe_name: safe_name = "Model"
         
-        model_name = part_name = abq_step_name = safe_name
-        job_name = base_name_for_objects
+        model_name = part_name = abq_step_name = _to_native_str(safe_name)
+        job_name = _to_native_str(base_name_for_objects)
+        cae_file_name = _to_native_str(base_name_for_objects + ".cae")
         
         if model_name not in mdb.models: myModel = mdb.Model(name=model_name)
         else:
@@ -2202,6 +2710,15 @@ def run_meshing_process():
                     if max(values) - min(values) > tol:
                         print('WARNING: MD domain {}{} periodic bounds differ: {}. Shared FE bounds may not match every MD period.'.format(axis, side, values))
 
+        if _file_mode:
+            _mb = params['fe_model_bbox']
+            for _di, _box in enumerate(md_boxes):
+                for _a, _ax in enumerate('xyz'):
+                    if _a == _thin_axis:
+                        continue
+                    if _box[_ax + 'lo'] < _mb[_a] - tol or _box[_ax + 'hi'] > _mb[_a + 3] + tol:
+                        print('CRITICAL WARNING: MD domain {} extends outside the FE model in {} (model spans {:.3f}..{:.3f}); part of that domain and its bridge falls outside the FE part.'.format(_di + 1, _ax, _mb[_a], _mb[_a + 3]))
+                        break
         sectioning_param = str(params.get('sectioning', 'auto')).lower()
         if sectioning_param == 'auto':
             sectioning_param = 'csg' if fe_element_shape == 'tet' else 'datum'
@@ -2245,6 +2762,9 @@ def run_meshing_process():
                 create_iface_nodes(myPart)
             else:
                 print("\nSkipping 'iface' node set creation as per 'have_iface = False'.")
+
+            if bridge_cellset:
+                split_bridge_sets_from_mesh(myPart, set_tol)
 
             if myPart.elements :
                 myAssembly = myModel.rootAssembly
@@ -2290,7 +2810,6 @@ def run_meshing_process():
                             f.write(line)
 
                 if myModel:
-                    cae_file_name = base_name_for_objects + ".cae"
                     mdb.saveAs(pathName=cae_file_name)
                     print("  CAE file saved as '{}' in {}.".format(cae_file_name, os.getcwd()))
 

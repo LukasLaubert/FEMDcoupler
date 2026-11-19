@@ -7,8 +7,9 @@ The workflow is orchestrated through a series of Python scripts that use Gmsh or
 ## Features
 
 - **FE & MD Model Generation**: Integrates a central MD region into a surrounding FE continuum based on a single LAMMPS data file, automatically conforming the FE geometry to the MD box coordinates. Supports both rectangular and cylindrical FE domains.
-- **Dimensionality (2D & 3D)**: Generates 3D or true 2D planar FE domains wrapping around the central MD box. In 2D, the mesh is generated along the active axes and automatically aligned in 3D space.
-- **Meshing**: Generates structured (hexahedral/quadrilateral) or unstructured (tetrahedral/triangular) meshes via Gmsh or Abaqus. Mesh density is fully configurable and supports adaptive coarsening towards boundaries.
+- **Dimensionality (2D & 3D)**: Generates 3D or true 2D planar FE domains wrapping around the central MD box; `fe_dimensionality = "auto"` detects planar CAD input. In 2D, the mesh is generated along the active axes and automatically aligned in 3D space.
+- **FE Domain from CAD File**: Optionally, `fe_model_file` imports a single-solid STEP/IGES model for the FE part instead, allowing arbitrary FE geometries.
+- **Meshing**: Generates structured (hexahedral/quadrilateral) or unstructured (tetrahedral/triangular) meshes via Gmsh or Abaqus. Mesh density is fully configurable and supports adaptive coarsening towards boundaries. Both backends produce the same element/node sets (MD/BD/FE, BOUN/EDGE/SURF/VERT).
 - **Fracture Mechanics**: Optionally introduces pre-cracks into the model.
     - **Notches**: Create notches starting from the outer surface/edge with configurable width, depth, and orientation.
     - **Cutouts**: Insert internal voids or channels (elliptical or cuboid) through the entire model.
@@ -58,7 +59,8 @@ The primary workflow is managed by the main run scripts, which execute a sequenc
 All model parameters are defined within the `ParamConfig` class in the **`FEMDcoupler_params.py`** file. Before running the workflow, modify this file to define your desired model.
 
 Key configurable aspects include:
-- FE domain geometry (rectangular or circular, 3D or 2D) and bridging region thickness.
+- FE domain geometry (rectangular, circular, or a CAD file; 3D or 2D) and bridging region thickness.
+- Placement of each MD region (original coordinates, a custom center, or centered on the FE domain).
 - Mesh parameters (element shape, sizing, and coarsening).
 - Custom boundary sets (e.g., using `boundary_sets.json`).
 - Cut and notch parameters for fracture studies.

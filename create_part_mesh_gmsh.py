@@ -41,6 +41,84 @@ if params.get('md_domains') and not params.get('md_domain_bounds'):
     else:
         raise RuntimeError('Multi-domain meshing requires domain bounds. Run via FEMDcoupler_run.py or provide md_domain_bounds.')
 
+# --- FE file-mode extent resolver (CAD file replaces numerics) ---
+try:
+    _string_types = basestring  # py2 kernel: JSON strings are unicode
+except NameError:
+    _string_types = str
+def _resolve_fe_extents(params):
+    dim = str(params.get('fe_dimensionality', 'auto')).lower()
+    if dim not in ('auto', '2d', '3d'):
+        raise ValueError("Invalid fe_dimensionality {!r}. Use 'auto', '2d' or '3d'.".format(params.get('fe_dimensionality')))
+    f_val = params.get('fe_model_file')
+    files = [f_val] if isinstance(f_val, _string_types) else (list(f_val) if f_val else [])
+    if not files:
+        umn = [None if v is False else v for v in params.get('fe_min_coords', [None, None, None])]
+        umx = [None if v is False else v for v in params.get('fe_max_coords', [None, None, None])]
+        if dim == 'auto':
+            if params.get('circular_burrito_radius') is not None:
+                params['fe_dimensionality'] = '2d'
+            else:
+                params['fe_dimensionality'] = '2d' if sum(1 for i in range(3) if umn[i] is None or umx[i] is None) == 1 else '3d'
+        return None, False
+    for f in files:
+        ext = os.path.splitext(f)[1].lower()
+        if ext in ('.msh', '.inp', '.obj', '.stl'):
+            raise ValueError('FE model file {!r} is a mesh, not CAD geometry. Provide the CAD model (.step/.stp, .iges/.igs).'.format(f))
+        if ext not in ('.step', '.stp', '.iges', '.igs'):
+            raise ValueError('FE model file {!r} has unsupported extension. Use CAD geometry (.step/.stp, .iges/.igs).'.format(f))
+        if not os.path.exists(f):
+            raise ValueError('FE model file not found: {!r}.'.format(f))
+    box = params.get('fe_model_bbox')
+    if box is None:
+        gmsh.initialize()
+        try:
+            gmsh.model.add('fe_bbox_probe')
+            boxes = []
+            for f in files:
+                for e in gmsh.model.occ.importShapes(os.path.abspath(f)):
+                    gmsh.model.occ.synchronize()
+                    boxes.append(gmsh.model.getBoundingBox(e[0], e[1]))
+            if not boxes:
+                raise ValueError('No importable geometry in FE model files.')
+            box = [min(b[0] for b in boxes), min(b[1] for b in boxes), min(b[2] for b in boxes), max(b[3] for b in boxes), max(b[4] for b in boxes), max(b[5] for b in boxes)]
+        finally:
+            gmsh.finalize()
+    lo, hi = list(box[:3]), list(box[3:])
+    t = max(float(params.get('tol', 1e-6)), 1e-9)
+    thin = [i for i in range(3) if hi[i] - lo[i] <= t]
+    if len(thin) > 1:
+        raise ValueError('FE model is degenerate in multiple axes; provide a planar or volumetric CAD model.')
+    thin_axis = thin[0] if thin else None
+    if params.get('circular_burrito_radius') is not None:
+        print('INFO: fe_model_file replaces numeric/burrito geometry; ignoring circular_burrito_radius.')
+        params['circular_burrito_radius'] = None
+    if thin_axis is not None:
+        if dim == '3d':
+            lo[thin_axis] = None
+            hi[thin_axis] = None
+            params['fe_dimensionality'] = '3d'
+        else:
+            lo[thin_axis] = False
+            hi[thin_axis] = False
+            params['fe_dimensionality'] = '2d'
+    elif dim == '2d':
+        raise ValueError('FE model is volumetric but fe_dimensionality is 2d; use 3d or auto.')
+    else:
+        params['fe_dimensionality'] = '3d'
+    _ex = params.get('fe_model_extrude_axis')
+    if _ex is not None:
+        if _ex not in (0, 1, 2):
+            raise ValueError('Invalid fe_model_extrude_axis {!r}. Must be 0, 1 or 2.'.format(_ex))
+        lo[_ex] = None
+        hi[_ex] = None
+        params['fe_dimensionality'] = '3d'
+    params['fe_min_coords'] = lo
+    params['fe_max_coords'] = hi
+    return (_ex if _ex is not None else thin_axis), True
+
+_thin_axis, _file_mode = _resolve_fe_extents(params)
+
 output_file = params.get('output_file', 'default_output')
 if params.get('generate_logs', False): sys.stdout = Tee(output_file + "_genFE.log", "w")
 
@@ -284,10 +362,45 @@ if burrito_radius:
                 worst, worst_dom = r, index + 1
     if worst > burrito_radius + tol:
         print('CRITICAL WARNING: circular FE radius {:g} does not enclose MD domain {} (needs at least {:.3f} about the FE center); part of that domain and its bridge falls outside the FE part.'.format(burrito_radius, worst_dom, worst))
+if _file_mode:
+    _mb = params['fe_model_bbox']
+    for _di, (_bmin, _bmax, _, _) in enumerate(domain_boxes):
+        for _a in range(3):
+            if _a == _thin_axis:
+                continue
+            if _bmin[_a] < _mb[_a] - tol or _bmax[_a] > _mb[_a + 3] + tol:
+                print('CRITICAL WARNING: MD domain {} extends outside the FE model in {} (model spans {:.3f}..{:.3f}); part of that domain and its bridge falls outside the FE part.'.format(_di + 1, 'xyz'[_a], _mb[_a], _mb[_a + 3]))
+                break
 
 # ==============================================================================
 # OpenCASCADE Geometry
 # ==============================================================================
+def _split_connected_groups(dim_e, tags):
+    tags = list(dict.fromkeys(tags))
+    if len(tags) < 2:
+        return [tags] if tags else []
+    bnd = {}
+    for _t in tags:
+        try:
+            bnd[_t] = set(c[1] for c in gmsh.model.getBoundary([(dim_e, _t)], combined=False, oriented=False))
+        except Exception:
+            bnd[_t] = set()
+    _parent = {t: t for t in tags}
+    def _find(a):
+        while _parent[a] != a:
+            _parent[a] = _parent[_parent[a]]
+            a = _parent[a]
+        return a
+    for _i, _a in enumerate(tags):
+        for _b in tags[_i + 1:]:
+            if bnd[_a] & bnd[_b]:
+                _ra, _rb = _find(_a), _find(_b)
+                if _ra != _rb:
+                    _parent[_ra] = _rb
+    _groups = {}
+    for _t in tags:
+        _groups.setdefault(_find(_t), []).append(_t)
+    return [sorted(_g) for _g in sorted(_groups.values(), key=lambda _g: gmsh.model.getBoundingBox(dim_e, _g[0])[:3])]
 gmsh.initialize()
 gmsh.option.setNumber("General.Terminal", 0)
 occ = gmsh.model.occ
@@ -335,7 +448,45 @@ if sectioning == 'auto':
     sectioning = 'csg' if fe_element_shape == 'tet' else 'datum'
     print("  Sectioning set to 'auto': resolved to '{}' based on element shape '{}'".format(sectioning, fe_element_shape))
 
-if burrito_radius and not is_2d:
+if _file_mode:
+    print("  Importing CAD FE model(s); skipping generated geometry.")
+    _model_files = [params['fe_model_file']] if isinstance(params['fe_model_file'], _string_types) else list(params['fe_model_file'])
+    v_fe_list = []
+    for _f in _model_files:
+        v_fe_list.extend(occ.importShapes(os.path.abspath(_f)))
+    if not v_fe_list:
+        raise ValueError('FE model file(s) contain no importable geometry.')
+    occ.synchronize()
+    _idims = set(d for d, t in v_fe_list)
+    _box = params['fe_model_bbox']
+    _bt = max(float(params.get('tol', 1e-6)), 1e-9)
+    _box_thin = next((k for k in range(3) if _box[k + 3] - _box[k] <= _bt), None)
+    if is_2d:
+        if _idims != set([2]) or _box_thin is None:
+            raise ValueError('Planar FE model must contain 2D faces; found entity dimensions {}.'.format(sorted(_idims)))
+    elif _box_thin is not None and params.get('fe_model_extrude_axis') is None:
+        if _idims != set([2]):
+            raise ValueError('Planar FE model must contain 2D faces for extrusion; found entity dimensions {}.'.format(sorted(_idims)))
+    elif _idims != set([3]):
+        raise ValueError('Volumetric FE model must contain 3D solids; found entity dimensions {}. Provide a solid CAD model.'.format(sorted(_idims)))
+    if _thin_axis is not None and not is_2d and params.get('fe_model_extrude_axis') is None:
+        _tfaces = [t for d, t in v_fe_list]
+        _planes = [(gmsh.model.getBoundingBox(2, t)[_thin_axis] + gmsh.model.getBoundingBox(2, t)[_thin_axis + 3]) / 2.0 for t in _tfaces]
+        if max(_planes) - min(_planes) > tol:
+            raise ValueError('Planar FE model faces must lie in one plane for extrusion.')
+        _delta = [0.0, 0.0, 0.0]
+        _delta[_thin_axis] = pad_min[_thin_axis] - _planes[0]
+        if abs(_delta[_thin_axis]) > 0:
+            occ.translate([(2, t) for t in _tfaces], _delta[0], _delta[1], _delta[2])
+            occ.synchronize()
+        _evec = [0.0, 0.0, 0.0]
+        _evec[_thin_axis] = pad_max[_thin_axis] - pad_min[_thin_axis]
+        v_fe_list = []
+        for _t in _tfaces:
+            v_fe_list.extend([e for e in occ.extrude([(2, _t)], _evec[0], _evec[1], _evec[2]) if e[0] == 3])
+        if not v_fe_list:
+            raise ValueError('FE model extrusion produced no 3D volumes.')
+elif burrito_radius and not is_2d:
     ax_c = pbc_dir - 1
     start_pt = list(mean_center)
     start_pt[ax_c] = pad_min[ax_c]
@@ -344,11 +495,13 @@ if burrito_radius and not is_2d:
                            pad_max[ax_c]-pad_min[ax_c] if ax_c==1 else 0,
                            pad_max[ax_c]-pad_min[ax_c] if ax_c==2 else 0,
                            burrito_radius)
+    v_fe_list = [(3, v_fe)]
 else:
     if is_2d and burrito_radius:
         v_fe = occ.addDisk(map_2d(mean_center)[0], map_2d(mean_center)[1], 0, burrito_radius, burrito_radius)
     else:
         v_fe = make_box(pad_min, pad_max)
+    v_fe_list = [(dim, v_fe)]
 
 plane_merge = tol
 if sectioning == 'csg':
@@ -357,10 +510,10 @@ if sectioning == 'csg':
     notch_width = params.get('notch_width')
     m = params['default_mesh_size'] * 10
     
-    vols_to_fragment = [(dim, v_fe)]
+    vols_to_fragment = list(v_fe_list)
     
     def add_intersected_box(bmin, bmax):
-        copies = occ.copy([(dim, v_fe)])
+        copies = occ.copy(v_fe_list)
         box = make_box(bmin, bmax)
         out, _ = occ.intersect(copies, [(dim, box)])
         if out: vols_to_fragment.extend(out)
@@ -372,11 +525,11 @@ if sectioning == 'csg':
     
     cut_vols = [(dim, make_box(lower, upper)) for lower, upper in fracture_regions]
     for cv in cut_vols:
-        copies = occ.copy([(dim, v_fe)])
+        copies = occ.copy(v_fe_list)
         out, _ = occ.intersect(copies, [cv])
         if out: vols_to_fragment.extend(out)
 
-    occ.fragment([(dim, v_fe)], vols_to_fragment[1:])
+    occ.fragment(v_fe_list, vols_to_fragment[len(v_fe_list):])
     occ.synchronize()
     
     # --- Inject Generic Boundary Constraints Partitions for CSG ---
@@ -912,7 +1065,29 @@ for k in range(3):
     _sb_min[k] -= _sb_margin
     _sb_max[k] += _sb_margin
 
+def _emit_side_groups(i, ax, side, tags):
+    groups = _split_connected_groups(boun_dim, tags)
+    if not groups:
+        return
+    _boun_surf_tags[(i, side)] = [t for g in groups for t in g]
+    names = ['BOUN_{}{}'.format(ax, side)] if len(groups) == 1 else ['BOUN_{}{}{}'.format(ax, side, k) for k in range(1, len(groups) + 1)]
+    for _name, _gtags in zip(names, groups):
+        _boun_enum_tags.setdefault((i, side), []).append((_name, _gtags))
+        gmsh.model.addPhysicalGroup(boun_dim, _gtags, name=_name)
+        print(f"Created Physical Group '{_name}' ({len(_gtags)} entities)")
+        _aname = _name.replace('BOUN_', 'EDGE_' if is_2d else 'SURF_')
+        gmsh.model.addPhysicalGroup(boun_dim, _gtags, name=_aname)
+        print(f"Created Physical Group '{_aname}' ({len(_gtags)} entities)")
+    if len(groups) > 1:
+        _all = [t for g in groups for t in g]
+        _uname = 'BOUN_{}{}'.format(ax, side)
+        gmsh.model.addPhysicalGroup(boun_dim, _all, name=_uname)
+        print(f"Created Physical Group '{_uname}' ({len(_all)} entities, union)")
+        _uaname = _uname.replace('BOUN_', 'EDGE_' if is_2d else 'SURF_')
+        gmsh.model.addPhysicalGroup(boun_dim, _all, name=_uaname)
+        print(f"Created Physical Group '{_uaname}' ({len(_all)} entities, union)")
 _boun_surf_tags = {}
+_boun_enum_tags = {}
 for i, ax in enumerate(axes):
     if is_2d and i == dropped_axis: continue
     if burrito_radius and i != pbc_dir - 1: continue
@@ -942,30 +1117,12 @@ for i, ax in enumerate(axes):
 
     lo_tags = [e[1] for e in lo_b if is_boun_entity_non_pad(e[1])]
     hi_tags = [e[1] for e in hi_b if is_boun_entity_non_pad(e[1])]
-    if lo_tags: 
-        _boun_surf_tags[(i, 'lo')] = lo_tags
-        gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"BOUN_{ax}lo")
-        print(f"Created Physical Group 'BOUN_{ax}lo' ({len(lo_tags)} entities)")
-        if is_2d:
-            gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"EDGE_{ax}lo")
-            print(f"Created Physical Group 'EDGE_{ax}lo' ({len(lo_tags)} entities)")
-        elif not is_2d:
-            gmsh.model.addPhysicalGroup(boun_dim, lo_tags, name=f"SURF_{ax}lo")
-            print(f"Created Physical Group 'SURF_{ax}lo' ({len(lo_tags)} entities)")
-    if hi_tags: 
-        _boun_surf_tags[(i, 'hi')] = hi_tags
-        gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"BOUN_{ax}hi")
-        print(f"Created Physical Group 'BOUN_{ax}hi' ({len(hi_tags)} entities)")
-        if is_2d:
-            gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"EDGE_{ax}hi")
-            print(f"Created Physical Group 'EDGE_{ax}hi' ({len(hi_tags)} entities)")
-        elif not is_2d:
-            gmsh.model.addPhysicalGroup(boun_dim, hi_tags, name=f"SURF_{ax}hi")
-            print(f"Created Physical Group 'SURF_{ax}hi' ({len(hi_tags)} entities)")
+    _emit_side_groups(i, ax, 'lo', lo_tags)
+    _emit_side_groups(i, ax, 'hi', hi_tags)
 
 # ==============================================================================
 # Boundary Edge (EDGE_*) and Vertex (VERT_*) Node Sets (always auto-created)
-# 3D: 12x EDGE_<ax><side>_<ax><side> + 8x VERT_x_y_z corners
+# 3D: EDGE_<sideA>_<sideB> per side pair (enumerated when a side has several surfaces) + VERT corners
 # 2D rectangular: 4x VERT_<ax><side>_<ax><side> corners (EDGE_* already aliased above)
 # Circular burrito: EDGE/VERT skipped (rim would need curve-specific logic)
 # ==============================================================================
@@ -973,49 +1130,60 @@ if burrito_radius is not None:
     print("Skipping EDGE_/VERT_ creation for circular burrito (only BOUN_/SURF_ caps kept).")
 elif is_2d:
     if len(kept_axes) == 2:
-        _ax1, _ax2 = axes[kept_axes[0]], axes[kept_axes[1]]
-        for _s1, _v1 in (('lo', part_min[kept_axes[0]]), ('hi', part_max[kept_axes[0]])):
-            for _s2, _v2 in (('lo', part_min[kept_axes[1]]), ('hi', part_max[kept_axes[1]])):
-                _b_min, _b_max = list(_sb_min), list(_sb_max)
-                _r1, _r2 = kept_axes.index(kept_axes[0]), kept_axes.index(kept_axes[1])
-                _b_min[_r1] = _v1 - tol; _b_max[_r1] = _v1 + tol
-                _b_min[_r2] = _v2 - tol; _b_max[_r2] = _v2 + tol
-                _b_min[2] = -tol; _b_max[2] = tol
-                _ents = gmsh.model.getEntitiesInBoundingBox(*(_b_min + _b_max), dim=0)
-                _tags = [e[1] for e in _ents if is_entity_non_pad(0, e[1])]
-                _vname = f"VERT_{_ax1}{_s1}_{_ax2}{_s2}"
-                if _tags:
-                    gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
-                    print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
+        _k1, _k2 = kept_axes[0], kept_axes[1]
+        for _s1 in ('lo', 'hi'):
+            for _s2 in ('lo', 'hi'):
+                _e1 = _boun_enum_tags.get((_k1, _s1), [])
+                _e2 = _boun_enum_tags.get((_k2, _s2), [])
+                if not _e1 or not _e2:
+                    continue
+                _v1 = part_min[_k1] if _s1 == 'lo' else part_max[_k1]
+                _v2 = part_min[_k2] if _s2 == 'lo' else part_max[_k2]
+                for _n1, _g1 in _e1:
+                    for _n2, _g2 in _e2:
+                        _b_min, _b_max = list(_sb_min), list(_sb_max)
+                        _r1, _r2 = kept_axes.index(_k1), kept_axes.index(_k2)
+                        _b_min[_r1] = _v1 - tol; _b_max[_r1] = _v1 + tol
+                        _b_min[_r2] = _v2 - tol; _b_max[_r2] = _v2 + tol
+                        _b_min[2] = -tol; _b_max[2] = tol
+                        _ents = gmsh.model.getEntitiesInBoundingBox(*(_b_min + _b_max), dim=0)
+                        _pts = [e[1] for e in _ents if is_entity_non_pad(0, e[1])]
+                        _s1set, _s2set = set(_g1), set(_g2)
+                        _tags = [_p for _p in _pts if (_s1set & set(abs(_u) for _u in gmsh.model.getAdjacencies(0, _p)[0])) and (_s2set & set(abs(_u) for _u in gmsh.model.getAdjacencies(0, _p)[0]))]
+                        _vname = 'VERT_{}_{}'.format(_n1.replace('BOUN_', ''), _n2.replace('BOUN_', ''))
+                        if _tags:
+                            gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
+                            print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
 else:
     _pairs = [(0, 1), (0, 2), (1, 2)]
     for _a, _b in _pairs:
-        _axa, _axb = axes[_a], axes[_b]
         for _sa in ('lo', 'hi'):
             for _sb in ('lo', 'hi'):
-                _surfs_a = _boun_surf_tags.get((_a, _sa), [])
-                _surfs_b = _boun_surf_tags.get((_b, _sb), [])
-                if not _surfs_a or not _surfs_b:
+                _ea = _boun_enum_tags.get((_a, _sa), [])
+                _eb = _boun_enum_tags.get((_b, _sb), [])
+                if not _ea or not _eb:
                     continue
-                _curves_a = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _surfs_a], oriented=False)}
-                _curves_b = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _surfs_b], oriented=False)}
-                _ax_free = 3 - _a - _b
-                _va = part_max[_a] if _sa == 'hi' else part_min[_a]
-                _vb = part_max[_b] if _sb == 'hi' else part_min[_b]
-                _tags = []
-                for _t in sorted(_curves_a | _curves_b):
-                    _bb = gmsh.model.getBoundingBox(1, _t)
-                    if abs(_bb[_a] - _va) > tol or abs(_bb[_a + 3] - _va) > tol:
-                        continue
-                    if abs(_bb[_b] - _vb) > tol or abs(_bb[_b + 3] - _vb) > tol:
-                        continue
-                    if _bb[_ax_free] < part_min[_ax_free] - tol or _bb[_ax_free + 3] > part_max[_ax_free] + tol:
-                        continue
-                    _tags.append(_t)
-                _ename = f"EDGE_{_axa}{_sa}_{_axb}{_sb}"
-                if _tags:
-                    gmsh.model.addPhysicalGroup(1, _tags, name=_ename)
-                    print(f"Created Physical Group '{_ename}' ({len(_tags)} entities)")
+                for _na, _ga in _ea:
+                    _curves_a = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _ga], oriented=False)}
+                    for _nb, _gb in _eb:
+                        _curves_b = {c[1] for c in gmsh.model.getBoundary([(2, t) for t in _gb], oriented=False)}
+                        _ax_free = 3 - _a - _b
+                        _va = part_max[_a] if _sa == 'hi' else part_min[_a]
+                        _vb = part_max[_b] if _sb == 'hi' else part_min[_b]
+                        _tags = []
+                        for _t in sorted(_curves_a & _curves_b):
+                            _bb = gmsh.model.getBoundingBox(1, _t)
+                            if abs(_bb[_a] - _va) > tol or abs(_bb[_a + 3] - _va) > tol:
+                                continue
+                            if abs(_bb[_b] - _vb) > tol or abs(_bb[_b + 3] - _vb) > tol:
+                                continue
+                            if _bb[_ax_free] < part_min[_ax_free] - tol or _bb[_ax_free + 3] > part_max[_ax_free] + tol:
+                                continue
+                            _tags.append(_t)
+                        _ename = 'EDGE_{}_{}'.format(_na.replace('BOUN_', ''), _nb.replace('BOUN_', ''))
+                        if _tags:
+                            gmsh.model.addPhysicalGroup(1, _tags, name=_ename)
+                            print(f"Created Physical Group '{_ename}' ({len(_tags)} entities)")
     for _sx, _vx in (('lo', part_min[0]), ('hi', part_max[0])):
         for _sy, _vy in (('lo', part_min[1]), ('hi', part_max[1])):
             for _sz, _vz in (('lo', part_min[2]), ('hi', part_max[2])):
@@ -1025,10 +1193,35 @@ else:
                 _b_min[2] = _vz - tol; _b_max[2] = _vz + tol
                 _ents = gmsh.model.getEntitiesInBoundingBox(*(_b_min + _b_max), dim=0)
                 _tags = [e[1] for e in _ents if is_entity_non_pad(0, e[1])]
-                _vname = f"VERT_x{_sx}_y{_sy}_z{_sz}"
-                if _tags:
-                    gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
-                    print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
+                if not _tags:
+                    continue
+                _parts = []
+                for _a, _s in ((0, _sx), (1, _sy), (2, _sz)):
+                    _groups = _boun_enum_tags.get((_a, _s), [])
+                    if len(_groups) <= 1:
+                        _parts.append('{}{}'.format(axes[_a], _s))
+                        continue
+                    _hit = None
+                    for _gn, _gt in _groups:
+                        _gset = set(_gt)
+                        for _p in _tags:
+                            _touches = False
+                            for _e in gmsh.model.getAdjacencies(0, _p)[0]:
+                                for _s2 in gmsh.model.getAdjacencies(1, abs(_e))[0]:
+                                    if abs(_s2) in _gset:
+                                        _touches = True
+                                        break
+                                if _touches:
+                                    break
+                            if _touches:
+                                _hit = _gn
+                                break
+                        if _hit:
+                            break
+                    _parts.append(_hit.replace('BOUN_', '') if _hit else '{}{}'.format(axes[_a], _s))
+                _vname = 'VERT_' + '_'.join(_parts)
+                gmsh.model.addPhysicalGroup(0, _tags, name=_vname)
+                print(f"Created Physical Group '{_vname}' ({len(_tags)} entities)")
 
 # ==============================================================================
 # Custom Boundary Feature Sets
@@ -1110,6 +1303,11 @@ for bf in boundary_features:
             parent_dim = pg_dim
             break
 
+    if len(parent_tags) == 0:
+        for _d, _t in gmsh.model.getPhysicalGroups():
+            _nm = gmsh.model.getPhysicalName(_d, _t)
+            if _nm.lower().startswith(boun_name_key) and _nm[len(boun_name_key):].isdigit() and _d == parent_dim:
+                parent_tags.extend(gmsh.model.getEntitiesForPhysicalGroup(_d, _t))
     if len(parent_tags) == 0:
         print(f"  WARNING: Parent set '{boun_name_key}' not found. Cannot create custom set '{set_name}'.")
         continue

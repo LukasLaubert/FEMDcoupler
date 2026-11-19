@@ -17,13 +17,15 @@ class ParamConfig:
     mesher = "gmsh"                        # meshing backend: "gmsh" (Gmsh/OpenCASCADE), "abaqus_gui" (Abaqus CAE with GUI), or "abaqus_nogui" (Abaqus CAE headless)
 
     # --- FE GEOMETRY PARAMETERS ---
-    fe_dimensionality = "2d"            # "3d" (default) or "2d"; in 2D mode, the axis with None/False bounds (rectangular) or pbc_direction (burrito) is dropped and a 2D planar part is generated
+    fe_dimensionality = "auto"          # "auto" (detect: planar input -> 2D, else 3D), "2d" or "3d" as override; in 2D mode, the axis with None/False bounds (rectangular), pbc_direction (burrito) or zero model thickness (file) is dropped and a 2D planar part is generated
     # (a) Rectangular FE systam: set 'circular_burrito_radius = None' below to use
-    fe_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
-    fe_max_coords = [115, 460, None]    # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise)
+    fe_min_coords = [-115, -460, None]  # X_min, Y_min, Z_min of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise); ignored when fe_model_file is set
+    fe_max_coords = [115, 460, None]    # X_max, Y_max, Z_max of FE domain (or None for PBCs in this direction); in 2D, use False to explicitly indicate the dropped axis (treating it as None otherwise); ignored when fe_model_file is set
     # (b) Circular FE system
     circular_burrito_radius = None      # radius of a circular burrito system from MD center | !!overwrites '(a) rectuangular FE system' if not None!!
     pbc_direction = 2                   # direction of periodic boundary conditions; 1: x, 2: y, 3: z
+    # (c) CAD file FE system: set a filename to use (replaces (a) and (b) numerics)
+    fe_model_file = None                # CAD file (.step/.stp; .iges/.igs Gmsh only); ["multiple", "path/to/files", "supported"] ; planar file + fe_dimensionality = "2d" drops the thin axis, fe_dimensionality = "3d" extrudes it over the MD bounds plus padding with no bridge in the uncoupled extrusion direction
 
     # --- FE REGION & PARTITION PARAMETERS ---
     fe_element_shape = "quad"    # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))

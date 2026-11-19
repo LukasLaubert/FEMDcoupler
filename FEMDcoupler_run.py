@@ -103,6 +103,9 @@ def execute_fe_worker(json_file):
                     total_wait, mesher_name))
         # ---------------------------------------------------------------------
 
+        _stale_inp = os.path.abspath(params.get('output_file', '')) + '.inp'
+        if os.path.exists(_stale_inp):
+            os.remove(_stale_inp)  # never pass on a stale mesh from a previous run
         if mesher in ('abaqus_gui', 'abaqus_nogui'):
             abaqus_mode = "noGUI" if mesher == 'abaqus_nogui' else "script"
             fe_print("[FE] Starting Abaqus mesh creation...")
@@ -124,7 +127,7 @@ def execute_fe_worker(json_file):
             for path in set(['.', output_dir or '.']):
                 if os.path.isdir(path):
                     for f in os.listdir(path):
-                        if f.endswith(('.pyc', '.jnl', '.exception', 'abaqus_acis.log', 'fort.7')) or 'abaqus.rpy' in f:
+                        if f.endswith(('.pyc', '.jnl', '.exception', 'abaqus_acis.log', 'fort.7')) or 'abaqus.rpy' in f or (f.startswith('temp-') and f.endswith('.sat')):
                             try: os.remove(os.path.join(path, f))
                             except OSError: pass
         # --------------------------------------
@@ -359,6 +362,100 @@ def _expand_input_files(value):
         files.extend(matches)
     return files
 
+_FE_CAD_EXTS = ('.step', '.stp', '.iges', '.igs')
+_FE_MESH_EXTS = ('.msh', '.inp', '.obj', '.stl')
+_fe_model_bbox_cache = {}
+
+def _check_fe_model_ext(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _FE_CAD_EXTS:
+        return
+    if ext in _FE_MESH_EXTS:
+        raise ValueError('FE model file {!r} is a mesh, not CAD geometry. Provide the CAD model (.step/.stp{}) instead.'.format(path, ', .iges/.igs' if ext not in ('.msh', '.inp') else ''))
+    raise ValueError('FE model file {!r} has unsupported extension. Use CAD geometry (.step/.stp, .iges/.igs where supported).'.format(path))
+
+def _expand_fe_model_files(value):
+    items = value if isinstance(value, list) else [value]
+    files = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError('Every FE model file must be a filename or wildcard.')
+        matches = sorted(glob.glob(item)) if glob.has_magic(item) else [item]
+        if not matches:
+            raise ValueError('No FE model files match {!r}.'.format(item))
+        for match in matches:
+            _check_fe_model_ext(match)
+            if not os.path.exists(match):
+                raise ValueError('FE model file not found: {!r}.'.format(match))
+        files.extend(matches)
+    return files
+
+def _cached_fe_model_bbox(path):
+    key = os.path.abspath(path)
+    if key not in _fe_model_bbox_cache:
+        try:
+            import gmsh
+        except ImportError:
+            raise RuntimeError('fe_model_file requires the gmsh Python package for model bounding-box resolution.')
+        gmsh.initialize()
+        try:
+            gmsh.model.add('fe_bbox_probe')
+            ents = gmsh.model.occ.importShapes(key)
+            if not ents:
+                raise ValueError('FE model file {!r} contains no importable geometry.'.format(path))
+            gmsh.model.occ.synchronize()
+            boxes = [gmsh.model.getBoundingBox(e[0], e[1]) for e in ents]
+            _fe_model_bbox_cache[key] = [min(b[0] for b in boxes), min(b[1] for b in boxes), min(b[2] for b in boxes), max(b[3] for b in boxes), max(b[4] for b in boxes), max(b[5] for b in boxes)]
+        finally:
+            gmsh.finalize()
+    return list(_fe_model_bbox_cache[key])
+
+def _read_data_box(path):
+    box = {}
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] in ('xlo', 'ylo', 'zlo') and parts[3] in ('xhi', 'yhi', 'zhi'):
+                box[parts[2]] = float(parts[0])
+                box[parts[3]] = float(parts[1])
+    if len(box) != 6:
+        raise ValueError('Could not read MD box from {!r}.'.format(path))
+    return box
+
+def _extrude_fe_model(files, axis, lo_v, hi_v, out_path, tol):
+    try:
+        import gmsh
+    except ImportError:
+        raise RuntimeError('fe_model_file extrusion requires the gmsh Python package.')
+    gmsh.initialize()
+    try:
+        gmsh.model.add('fe_extrude')
+        faces = []
+        for f in files:
+            faces.extend([t for d, t in gmsh.model.occ.importShapes(f) if d == 2])
+        if not faces:
+            raise ValueError('Planar FE model must contain 2D faces for extrusion.')
+        gmsh.model.occ.synchronize()
+        plane = [(gmsh.model.getBoundingBox(2, t)[axis] + gmsh.model.getBoundingBox(2, t)[axis + 3]) / 2.0 for t in faces]
+        if max(plane) - min(plane) > tol:
+            raise ValueError('Planar FE model faces must lie in one plane for extrusion.')
+        delta = [0.0, 0.0, 0.0]
+        delta[axis] = lo_v - plane[0]
+        if abs(delta[axis]) > 0:
+            gmsh.model.occ.translate([(2, t) for t in faces], delta[0], delta[1], delta[2])
+            gmsh.model.occ.synchronize()
+        vec = [0.0, 0.0, 0.0]
+        vec[axis] = hi_v - lo_v
+        vols = []
+        for t in faces:
+            vols.extend([e for e in gmsh.model.occ.extrude([(2, t)], vec[0], vec[1], vec[2]) if e[0] == 3])
+        if not vols:
+            raise ValueError('FE model extrusion produced no 3D volumes.')
+        gmsh.model.occ.synchronize()
+        gmsh.write(out_path)
+    finally:
+        gmsh.finalize()
+
 
 def _resolve_domain_values(name, value, count):
     """Broadcast one value, or validate one value per MD domain."""
@@ -442,6 +539,26 @@ def generate_json_configs(params_path=None):
         except Exception as e:
             sys.stderr.write("WARNING: Failed to read {}: {}\n".format(b_file, e))
 
+    f_val = getattr(Config, 'fe_model_file', None)
+    if isinstance(f_val, str) and f_val.lower() == 'none':
+        f_val = None
+    if f_val is None:
+        fe_setup_values = [None] * len(setup_inputs)
+    elif mode == 'combined':
+        if not isinstance(f_val, list) or len(f_val) != len(setup_inputs):
+            raise ValueError('combined mode requires one fe_model_file value per setup.')
+        fe_setup_values = list(f_val)
+    elif mode == 'multi_domain':
+        fe_setup_values = [f_val] * len(setup_inputs)
+    else:
+        flat = _expand_fe_model_files(f_val)
+        if len(flat) == 1:
+            fe_setup_values = flat * len(setup_inputs)
+        elif len(flat) == len(setup_inputs):
+            fe_setup_values = flat
+        else:
+            raise ValueError('FE model files ({} expanded) must be 1 shared file or one per setup ({}).'.format(len(flat), len(setup_inputs)))
+
     json_files = []
     for i in range(len(setup_inputs)):
         params_dict = {
@@ -462,6 +579,49 @@ def generate_json_configs(params_path=None):
         params_dict['output_file'] = abs_output
         if mode in ('multi_domain', 'combined'):
             params_dict['md_domains'] = _resolve_multidomain_params(params_dict, domain_files, mode == 'combined', i, len(setup_inputs))
+        fe_val = fe_setup_values[i]
+        if fe_val is None:
+            params_dict['fe_model_file'] = None
+            params_dict['fe_model_bbox'] = None
+        else:
+            if params_dict.get('circular_burrito_radius') is not None:
+                print('INFO: fe_model_file replaces numeric/burrito geometry; ignoring circular_burrito_radius.')
+                params_dict['circular_burrito_radius'] = None
+            dom_files = _expand_fe_model_files(fe_val)
+            if len(dom_files) == 1:
+                dom_files = dom_files * len(domain_files)
+            if len(dom_files) != len(domain_files):
+                raise ValueError('Setup {}: FE model files ({}) must be 1 shared file or one per MD domain ({}).'.format(i, len(dom_files), len(domain_files)))
+            dom_files = [os.path.abspath(f).replace('\\', '/') for f in dom_files]
+            dom_boxes = [_cached_fe_model_bbox(f) for f in dom_files]
+            extrusion = None
+            if str(getattr(Config, 'fe_dimensionality', 'auto')).lower() == '3d':
+                _t = max(float(getattr(Config, 'tol', 1e-6)), 1e-9)
+                _ub = [min(b[0] for b in dom_boxes), min(b[1] for b in dom_boxes), min(b[2] for b in dom_boxes), max(b[3] for b in dom_boxes), max(b[4] for b in dom_boxes), max(b[5] for b in dom_boxes)]
+                _thin = [k for k in range(3) if _ub[k + 3] - _ub[k] <= _t]
+                if len(_thin) > 1:
+                    raise ValueError('FE model is degenerate in multiple axes; provide a planar or volumetric CAD model.')
+                extrusion = _thin[0] if _thin else None
+            if extrusion is not None:
+                _md = [_read_data_box(f) for f in domain_files]
+                _pad = float(getattr(Config, 'default_mesh_size', 10)) if getattr(Config, 'have_padding', True) else 0.0
+                _elo = min(b[['xlo', 'ylo', 'zlo'][extrusion]] for b in _md) - _pad
+                _ehi = max(b[['xhi', 'yhi', 'zhi'][extrusion]] for b in _md) + _pad
+                _derived = abs_output + '.cad.step'
+                _extrude_fe_model(dom_files, extrusion, _elo, _ehi, _derived, _t)
+                dom_files = [_derived.replace('\\', '/')]
+                dom_boxes = [_cached_fe_model_bbox(_derived)]
+            _ub = [min(b[0] for b in dom_boxes), min(b[1] for b in dom_boxes), min(b[2] for b in dom_boxes), max(b[3] for b in dom_boxes), max(b[4] for b in dom_boxes), max(b[5] for b in dom_boxes)]
+            _planar = extrusion is not None or any(_ub[k + 3] - _ub[k] <= max(float(getattr(Config, 'tol', 1e-6)), 1e-9) for k in range(3))
+            if _planar and extrusion is None and str(getattr(Config, 'mesher', 'gmsh')).lower().startswith('abaqus'):
+                raise ValueError("Abaqus cannot mesh a planar CAD model in 2d; use mesher='gmsh' or fe_dimensionality='3d' (the planar model is then extruded over the MD bounds).")
+            params_dict['fe_model_extrude_axis'] = extrusion
+            if mode in ('multi_domain', 'combined'):
+                for domain, fpath, box in zip(params_dict['md_domains'], dom_files, dom_boxes):
+                    domain['fe_model_file'] = fpath
+                    domain['fe_model_bbox'] = box
+            params_dict['fe_model_file'] = dom_files[0] if len(set(dom_files)) == 1 else dom_files
+            params_dict['fe_model_bbox'] = [min(b[0] for b in dom_boxes), min(b[1] for b in dom_boxes), min(b[2] for b in dom_boxes), max(b[3] for b in dom_boxes), max(b[4] for b in dom_boxes), max(b[5] for b in dom_boxes)]
 
         # Inject the pre-loaded boundary features into the worker payload
         params_dict['boundary_features'] = global_boundary_features
