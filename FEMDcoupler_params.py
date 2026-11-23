@@ -49,10 +49,11 @@ class ParamConfig:
 
     # --- MD PARAMETERS ---
     md_center_coords = [None, None, None]  # [x, y, z] positioning of MD system: None (keep original), "fe_center" (center MD according to FE boundaries or 0 if FE is None/unbounded), or a number (sets MD center coordinate to this value)
+    md_region_shape = "box"                # "box" (rectangular MD region, original behaviour) or "round" (largest circle/sphere inscribed in the atom extents: sphere when the FE wraps all directions, cylinder when exactly one direction is open/PBC, sandwich -> error; 2D builds the cylinder around the dropped axis); needs fe_element_shape "tet"/"tri" and skips LAMMPS preprocessing
     dpd_thickness = 15                     # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion
     anchor_placement_probability = 0.8     # probability of putting an anchor atom on a particle in the bridge_thickness region; set to 0 for having no anchors
     anchor_eligible_types = [1, 2]         # List of atom types allowed to receive anchors, format: [1,3,6,13]; if None, all atoms in BD are eligible
-    anchor_symmetric_correction = True     # if true, adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors
+    anchor_symmetric_correction = True     # if true (box regions only), adjusts the number of anchors to ensure that each opposite region/edge/corner has the same number of anchors; for md_region_shape "round" set a NUMBER instead: it splits the bridge ring into that many equal-volume patches (angular/axial for a cylinder, equal-angle bands/sectors for a sphere) that each get the same number of anchors
     ANCHOR_ATOM_MASS_VAL = 1.0e-50         # mass of the anchor atoms (must be non-zero)
     truncate_chains = True                 # if True, truncates border chains in directions of specified fe_min_coords and/or fe_max_coords (where we have FE) (this is essential wherever we do not have PBCs in the MD region)
     remove_molecules_threshold = None      # threshold of atoms per molecule: molecules with <= this number of atoms (after cut) are deleted entirely; None disables this

@@ -136,7 +136,7 @@ else:
     do_post = min_param in ('post', 'dual')
     do_equil = bool(params.get('lammps_equilibration', False))
 
-    if do_pre or do_post or do_equil:
+    if (do_pre or do_post or do_equil) and str(params.get('md_region_shape', 'box')).lower() != 'round':
         target_data = output_file + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
         print("Waiting for preprocessed MD system results...")
         wait_start = time.time()
@@ -311,6 +311,115 @@ def map_3d(cx, cy):
     c[dropped_axis] = mean_center[dropped_axis]
     return c
 
+# --- Round MD regions (md_region_shape = "round") ---
+def _resolve_round_specs(params, boxes, is_2d_mode, drop_ax, bridge_t, tol_v):
+    """Per-domain round descriptors in model space; None for box domains."""
+    doms = params.get('md_fracture_domains') or params.get('md_domains') or []
+    global_shape = str(params.get('md_region_shape', 'box')).lower()
+    shapes = []
+    for index in range(len(boxes)):
+        shape = str((doms[index] if index < len(doms) else {}).get('md_region_shape', global_shape)).lower()
+        if shape not in ('box', 'round'):
+            raise ValueError("Invalid md_region_shape {!r}; use 'box' or 'round'.".format(shape))
+        shapes.append(shape)
+    if 'round' not in shapes:
+        return [None] * len(boxes)
+    fe_lo = [None if v is False else v for v in params.get('fe_min_coords', [None, None, None])]
+    fe_hi = [None if v is False else v for v in params.get('fe_max_coords', [None, None, None])]
+    if params.get('circular_burrito_radius') is not None:
+        open_axes = [int(params.get('pbc_direction', 3)) - 1]
+    else:
+        open_axes = [i for i in range(3) if fe_lo[i] is None or fe_hi[i] is None]
+    if len(open_axes) > 1:
+        raise ValueError("md_region_shape = 'round' does not support sandwich setups (open directions {}); bound all but at most one FE direction or use 'box'.".format(['xyz'[i] for i in open_axes]))
+    if is_2d_mode:
+        axis, kind = drop_ax, 'cylinder'
+    elif not open_axes:
+        axis, kind = None, 'sphere'
+    else:
+        axis, kind = open_axes[0], 'cylinder'
+    specs = []
+    for index, box in enumerate(boxes):
+        if shapes[index] != 'round':
+            specs.append(None)
+            continue
+        center = [(box['xyz'[i] + 'lo'] + box['xyz'[i] + 'hi']) / 2.0 for i in range(3)]
+        cross = [i for i in range(3) if i != axis] if axis is not None else [0, 1, 2]
+        radius = min((box['xyz'[i] + 'hi'] - box['xyz'[i] + 'lo']) / 2.0 for i in cross)
+        if radius <= bridge_t + tol_v:
+            raise ValueError('Round MD region radius ({:.4f}) of domain {} must exceed bridge_thickness ({}).'.format(radius, index + 1, bridge_t))
+        if is_2d_mode:
+            specs.append({'kind': 'cylinder', 'center': list(map_2d(center)), 'radius': radius, 'axis': 2, 'cross': [0, 1], 'axial_bounds': None})
+        else:
+            axb = (box['xyz'[axis] + 'lo'], box['xyz'[axis] + 'hi']) if axis is not None else None
+            specs.append({'kind': kind, 'center': center, 'radius': radius, 'axis': axis, 'cross': cross, 'axial_bounds': axb})
+    for index, spec in enumerate(specs):
+        if spec is not None:
+            print("Round MD region {}: {} centered at ({:.4f}, {:.4f}, {:.4f}) radius {:.4f}".format(index + 1, spec['kind'], spec['center'][0], spec['center'][1], spec['center'][2], spec['radius']))
+    return specs
+
+def _round_point_radius(point, spec):
+    c = spec['center']
+    if spec['kind'] == 'cylinder':
+        return math.sqrt(sum((point[i] - c[i]) ** 2 for i in spec['cross']))
+    return math.sqrt(sum((point[i] - c[i]) ** 2 for i in range(3)))
+
+def _round_entity_sample_points(dim_e, tag):
+    pts = []
+    for _d, _t in gmsh.model.getBoundary([(dim_e, tag)], combined=False, recursive=True, oriented=False):
+        if _d == 0:
+            pts.append(gmsh.model.getValue(0, abs(_t), []))
+    if dim_e == 2:
+        curves = gmsh.model.getBoundary([(2, tag)], combined=False, recursive=False, oriented=False)
+        faces = [(2, tag)]
+    elif dim_e == 3:
+        faces = gmsh.model.getBoundary([(3, tag)], combined=False, recursive=False, oriented=False)
+        curves = gmsh.model.getBoundary(faces, combined=False, recursive=False, oriented=False) if faces else []
+    else:
+        faces, curves = [], []
+    for _d, _t in curves:
+        if _d == 1:
+            try:
+                u0, u1 = gmsh.model.getParametrizationBounds(1, abs(_t))
+                pts.append(gmsh.model.getValue(1, abs(_t), [(u0[0] + u1[0]) / 2.0]))
+            except Exception:
+                pass
+    if dim_e == 3:
+        for _d, _t in faces:
+            if _d == 2:
+                try:
+                    u0, u1 = gmsh.model.getParametrizationBounds(2, abs(_t))
+                    pts.append(gmsh.model.getValue(2, abs(_t), [(u0[0] + u1[0]) / 2.0, (u0[1] + u1[1]) / 2.0]))
+                except Exception:
+                    pass
+    return pts
+
+def _round_entity_in_radius(dim_e, tag, spec, max_r, tol_v):
+    if spec.get('axial_bounds') is not None:
+        bb = gmsh.model.getBoundingBox(dim_e, tag)
+        ax = spec['axis']
+        ax_lo, ax_hi = spec['axial_bounds']
+        if bb[ax] < ax_lo - tol_v or bb[ax + 3] > ax_hi + tol_v:
+            return False
+    pts = _round_entity_sample_points(dim_e, tag)
+    if not pts:
+        return False
+    return all(_round_point_radius(p, spec) <= max_r + tol_v for p in pts)
+
+round_specs = _resolve_round_specs(params, domain_bounds, is_2d, dropped_axis, bt, tol)
+for _i, _spec in enumerate(round_specs):
+    if _spec is not None and _spec['kind'] == 'cylinder' and not is_2d and _spec['axis'] is not None:
+        _spec['axial_bounds'] = (domain_boxes[_i][0][_spec['axis']], domain_boxes[_i][1][_spec['axis']])
+any_round = any(spec is not None for spec in round_specs)
+for _i, _spec in enumerate(round_specs):
+    if _spec is None:
+        continue
+    _pmin = map_2d(part_min) if is_2d else part_min
+    _pmax = map_2d(part_max) if is_2d else part_max
+    _out = [_k for _k in _spec['cross'] if _spec['center'][_k] - _spec['radius'] < _pmin[_k] - tol or _spec['center'][_k] + _spec['radius'] > _pmax[_k] + tol]
+    if _out:
+        print('CRITICAL WARNING: round MD region {} exceeds the FE part along {}; the bridge partly falls outside the FE domain.'.format(_i + 1, ['xyz'[_k] for _k in _out]))
+
 def burrito_cross_axes():
     axial_axis = pbc_dir - 1
     return axial_axis, [i for i in range(3) if i != axial_axis]
@@ -415,16 +524,22 @@ def make_box(cmin, cmax):
 
 print("\nBuilding OpenCASCADE Constructive Solid Geometry...")
 fracture_regions = []
+def _add_fracture_box(lo, hi):
+    if not any(all(abs(a - b) <= tol for a, b in zip(lo + hi, elo + ehi)) for elo, ehi in fracture_regions):
+        fracture_regions.append((lo, hi))
 fracture_domains = params.get('md_fracture_domains') or ([params] if (any(w is not None for w in params.get('cut_width', [None]*3)) or params.get('notch_width') is not None) else [])
 for index, fracture in enumerate(fracture_domains):
     margin = params['default_mesh_size'] * 10
-    for i, width in enumerate(fracture.get('cut_width', [None]*3)):
-        if width is None or (is_2d and i == dropped_axis): continue
+    cuts = [(i, w, (fracture.get('cut_shift', [None]*3)[i] or 0))
+            for i, w in enumerate(fracture.get('cut_width', [None]*3))
+            if w is not None and not (is_2d and i == dropped_axis)]
+    if cuts:
         lower = [part_min[k]-margin for k in range(3)]
         upper = [part_max[k]+margin for k in range(3)]
-        center = (part_min[i]+part_max[i])/2 + (fracture.get('cut_shift', [None]*3)[i] or 0)
-        lower[i], upper[i] = center-max(abs(width), tol)/2, center+max(abs(width), tol)/2
-        fracture_regions.append((lower, upper))
+        for i, width, shift in cuts:
+            center = (part_min[i]+part_max[i])/2 + shift
+            lower[i], upper[i] = center-max(abs(width), tol)/2, center+max(abs(width), tol)/2
+        _add_fracture_box(lower, upper)
     width = fracture.get('notch_width')
     if width is not None:
         normal, plane = fracture['notch_normal']-1, abs(fracture['notch_plane'])-1
@@ -442,11 +557,14 @@ for index, fracture in enumerate(fracture_domains):
             depth = abs(surface - (box[axes[plane]+'lo']+box[axes[plane]+'hi'])/2)
         if positive: lower[plane] = surface-abs(depth)
         else: upper[plane] = surface+abs(depth)
-        fracture_regions.append((lower, upper))
+        _add_fracture_box(lower, upper)
 sectioning = str(params.get('sectioning', 'auto')).lower()
 if sectioning == 'auto':
     sectioning = 'csg' if fe_element_shape == 'tet' else 'datum'
     print("  Sectioning set to 'auto': resolved to '{}' based on element shape '{}'".format(sectioning, fe_element_shape))
+if any_round and sectioning != 'csg':
+    print("  INFO: round MD regions need localized CSG sectioning; overriding sectioning='{}'.".format(sectioning))
+    sectioning = 'csg'
 
 if _file_mode:
     print("  Importing CAD FE model(s); skipping generated geometry.")
@@ -518,19 +636,52 @@ if sectioning == 'csg':
         out, _ = occ.intersect(copies, [(dim, box)])
         if out: vols_to_fragment.extend(out)
         
-    add_intersected_box(part_min, part_max)
-    for box_min, box_max, core_min, core_max in domain_boxes:
+    def _round_tool(spec, radius, box_min, box_max):
+        c = spec['center']
+        if spec['kind'] == 'sphere':
+            return occ.addSphere(c[0], c[1], c[2], radius)
+        if is_2d:
+            return occ.addDisk(c[0], c[1], 0.0, radius, radius)
+        axis = spec['axis']
+        start = list(c)
+        start[axis] = box_min[axis]
+        vec = [0.0, 0.0, 0.0]
+        vec[axis] = box_max[axis] - box_min[axis]
+        return occ.addCylinder(start[0], start[1], start[2], vec[0], vec[1], vec[2], radius)
+
+    def add_intersected_tool(tool_tag):
+        copies = occ.copy(v_fe_list)
+        out, _ = occ.intersect(copies, [(dim, tool_tag)])
+        if out: vols_to_fragment.extend(out)
+
+    _pad_is_part = all(abs(pad_min[i] - part_min[i]) <= tol and abs(pad_max[i] - part_max[i]) <= tol for i in (kept_axes if is_2d else range(3)))
+    if not (any_round and _pad_is_part):  # avoid duplicating the part volume; round tools need exact faces
+        add_intersected_box(part_min, part_max)
+    for _idx, (box_min, box_max, core_min, core_max) in enumerate(domain_boxes):
+        _spec = round_specs[_idx]
+        if _spec is not None:
+            if params.get('full_elem_bridge', True):
+                add_intersected_tool(_round_tool(_spec, _spec['radius'], box_min, box_max))
+            add_intersected_tool(_round_tool(_spec, _spec['radius'] - bt, box_min, box_max))
+            continue
         if params.get('full_elem_bridge', True): add_intersected_box(box_min, box_max)
         add_intersected_box(core_min, core_max)
-    
+    occ.synchronize()
     cut_vols = [(dim, make_box(lower, upper)) for lower, upper in fracture_regions]
+    fracture_tools = []
     for cv in cut_vols:
         copies = occ.copy(v_fe_list)
         out, _ = occ.intersect(copies, [cv])
-        if out: vols_to_fragment.extend(out)
+        if out: fracture_tools.extend(out)
 
     occ.fragment(v_fe_list, vols_to_fragment[len(v_fe_list):])
     occ.synchronize()
+    if fracture_tools:
+        # Fragment the void region separately so thin boxes overlapping round shells stay intact
+        _ft_set = set(fracture_tools)
+        _base_ents = [e for e in gmsh.model.getEntities(dim) if e not in _ft_set]
+        occ.fragment(_base_ents, fracture_tools)
+        occ.synchronize()
     
     # --- Inject Generic Boundary Constraints Partitions for CSG ---
     boundary_features = params.get('boundary_features', [])
@@ -949,6 +1100,39 @@ else:
 print("Classifying resulting volumes into Physical Groups...")
 groups = {'FE': [], 'BD': [], 'MD':[], 'PAD':[], 'EMPTY':[]}
 cls_tol = max(tol, plane_merge)  # merged section planes may sit just outside a box
+# Exact void test by mass for fragments whose loose OCCT bbox overlaps a void box
+_empty_mass_tags = set()
+if fracture_regions:
+    _void_tools = [(dim, make_box(lower, upper)) for lower, upper in fracture_regions]
+    occ.synchronize()
+    if len(_void_tools) > 1:
+        _fused, _ = occ.fuse([_void_tools[0]], _void_tools[1:])
+        occ.synchronize()
+        _void_tools = list(_fused)
+    _kept_i = kept_axes if is_2d else range(3)
+    for _ent in gmsh.model.getEntities(dim):
+        _bb = gmsh.model.getBoundingBox(_ent[0], _ent[1])
+        _ebmin = list(map_3d(_bb[0], _bb[1])) if is_2d else list(_bb[:3])
+        _ebmax = list(map_3d(_bb[3], _bb[4])) if is_2d else list(_bb[3:])
+        if any(all(_ebmin[k] >= lo[k] - tol and _ebmax[k] <= hi[k] + tol for k in _kept_i) for lo, hi in fracture_regions):
+            _empty_mass_tags.add(_ent[1])
+            continue
+        if not any(all(_ebmax[k] >= lo[k] - tol and _ebmin[k] <= hi[k] + tol for k in _kept_i) for lo, hi in fracture_regions):
+            continue
+        _m = occ.getMass(_ent[0], _ent[1])
+        if _m <= 0:
+            continue
+        _cp = occ.copy([_ent])
+        _inter, _ = occ.intersect(_cp, _void_tools, removeTool=False)
+        occ.synchronize()
+        _mi = sum(occ.getMass(e[0], e[1]) for e in _inter)
+        if _inter:
+            occ.remove(_inter, recursive=True)
+        occ.synchronize()
+        if abs(_mi - _m) <= max(1e-5 * abs(_m), 1e-9):
+            _empty_mass_tags.add(_ent[1])
+    occ.remove(_void_tools, recursive=True)
+    occ.synchronize()
 
 for entity in gmsh.model.getEntities(dim):
     tag = entity[1]
@@ -963,15 +1147,31 @@ for entity in gmsh.model.getEntities(dim):
         ebmax = list(map_3d(bmax_raw[0], bmax_raw[1])) if is_2d else bmax_raw
         return all(ebmin[i] >= rmin[i] - pad and ebmax[i] <= rmax[i] + pad for i in (kept_axes if is_2d else range(3)))
 
-    is_empty = any(is_contained(lower, upper) for lower, upper in fracture_regions)
+    is_empty = (tag in _empty_mass_tags) or any(is_contained(lower, upper) for lower, upper in fracture_regions)
 
     if is_empty: groups['EMPTY'].append(tag)
     else:
-        md_hit = next((i for i, (_, _, cmin, cmax) in enumerate(domain_boxes) if is_contained(cmin, cmax, cls_tol)), None)
+        md_hit = None
+        for _i, _spec in enumerate(round_specs):
+            if _spec is not None:
+                if _round_entity_in_radius(dim, tag, _spec, _spec['radius'] - bt, cls_tol):
+                    md_hit = _i
+                    break
+            elif is_contained(domain_boxes[_i][2], domain_boxes[_i][3], cls_tol):
+                md_hit = _i
+                break
         if md_hit is not None:
             groups.setdefault(_md_label(md_hit), []).append(tag)
         elif params.get('full_elem_bridge', True):
-            bd_hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if is_contained(bmin, bmax, cls_tol)), None)
+            bd_hit = None
+            for _i, _spec in enumerate(round_specs):
+                if _spec is None:
+                    if is_contained(domain_boxes[_i][0], domain_boxes[_i][1], cls_tol):
+                        bd_hit = _i
+                        break
+                elif _round_entity_in_radius(dim, tag, _spec, _spec['radius'], cls_tol):
+                    bd_hit = _i
+                    break
             if bd_hit is not None:
                 groups.setdefault(_bd_label(bd_hit), []).append(tag)
             elif is_contained(part_min, part_max): groups['FE'].append(tag)
@@ -1484,13 +1684,55 @@ else:
     
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 1 if (is_hex and is_2d and burrito_radius) else 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12 if (any_round and fracture_regions) else 0)
     # Always enforce size via MeshSizeMin/Max — setSize alone is ignored when FromPoints=0
-    gmsh.option.setNumber("Mesh.MeshSizeMin", base_size)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0 if (any_round and fracture_regions) else base_size)
     gmsh.option.setNumber("Mesh.MeshSizeMax", base_size if coarsening == 1.0 else base_size * coarsening)
 
     fields = []  # pin geometric points inside the MD box so the thin BD shell keeps base_size (MeshSizeFromPoints=0 otherwise ignores them)
+    pad_lo_m = map_2d(pad_min) if is_2d else pad_min
+    pad_hi_m = map_2d(pad_max) if is_2d else pad_max
     for field_id, (box_min, box_max, _, _) in enumerate(domain_boxes, 1):
+        spec = round_specs[field_id - 1]
+        if spec is not None:
+            cmin_mapped = [spec['center'][i] - spec['radius'] for i in range(3)]
+            cmax_mapped = [spec['center'][i] + spec['radius'] for i in range(3)]
+            if spec.get('axial_bounds') is not None:
+                cmin_mapped[spec['axis']], cmax_mapped[spec['axis']] = spec['axial_bounds']
+            fine_pts = []
+            for _p in gmsh.model.getEntitiesInBoundingBox(cmin_mapped[0] - tol, cmin_mapped[1] - tol, cmin_mapped[2] - tol,
+                                                          cmax_mapped[0] + tol, cmax_mapped[1] + tol, cmax_mapped[2] + tol, dim=0):
+                if _round_point_radius(gmsh.model.getValue(0, _p[1], []), spec) <= spec['radius'] + tol:
+                    fine_pts.append(_p)
+            if fine_pts:
+                gmsh.model.mesh.setSize(fine_pts, base_size)
+                print(f"  Pinned {len(fine_pts)} geometric points inside round MD domain {field_id}")
+            if coarsening != 1.0:
+                if spec['kind'] == 'sphere' or is_2d:
+                    gmsh.model.mesh.field.add("Ball", field_id)
+                    gmsh.model.mesh.field.setNumber(field_id, "Radius", spec['radius'])
+                    for i, axis in enumerate(('X', 'Y', 'Z')):
+                        gmsh.model.mesh.field.setNumber(field_id, axis + "Center", spec['center'][i])
+                    gmsh.model.mesh.field.setNumber(field_id, "VIn", base_size)
+                    gmsh.model.mesh.field.setNumber(field_id, "VOut", base_size * coarsening)
+                    chk_axes = [0, 1] if is_2d else [0, 1, 2]
+                    distances = [pad_hi_m[i] - cmax_mapped[i] for i in chk_axes] + [cmin_mapped[i] - pad_lo_m[i] for i in chk_axes]
+                    positive = [distance for distance in distances if distance > tol]
+                    gmsh.model.mesh.field.setNumber(field_id, "Thickness", min(positive) if positive else base_size * 2)
+                else:
+                    distances = [pad_hi_m[i] - cmax_mapped[i] for i in spec['cross']] + [cmin_mapped[i] - pad_lo_m[i] for i in spec['cross']]
+                    positive = [distance for distance in distances if distance > tol]
+                    thick = min(positive) if positive else base_size * 2
+                    ax_names = ('x', 'y', 'z')
+                    c0, c1 = spec['cross']
+                    r_expr = "sqrt(({}-({}))^2+({}-({}))^2)".format(
+                        ax_names[c0], repr(spec['center'][c0]), ax_names[c1], repr(spec['center'][c1]))
+                    expr = "{}+({})*max(0.0,min(1.0,({}-({}))/({})))".format(
+                        repr(base_size), repr(base_size * coarsening - base_size), r_expr, repr(spec['radius']), repr(thick))
+                    gmsh.model.mesh.field.add("MathEval", field_id)
+                    gmsh.model.mesh.field.setString(field_id, "F", expr)
+                fields.append(field_id)
+            continue
         cmin_mapped = map_2d(box_min) if is_2d else box_min
         cmax_mapped = map_2d(box_max) if is_2d else box_max
         fine_pts = gmsh.model.getEntitiesInBoundingBox(
@@ -1506,9 +1748,7 @@ else:
             for i, axis in enumerate(('X', 'Y', 'Z')):
                 gmsh.model.mesh.field.setNumber(field_id, axis + "Min", min(cmin_mapped[i], cmax_mapped[i]) - tol)
                 gmsh.model.mesh.field.setNumber(field_id, axis + "Max", max(cmin_mapped[i], cmax_mapped[i]) + tol)
-            pad_lo = map_2d(pad_min) if is_2d else pad_min
-            pad_hi = map_2d(pad_max) if is_2d else pad_max
-            distances = [max(pad_hi[i] - cmax_mapped[i], cmin_mapped[i] - pad_lo[i]) for i in range(3)]
+            distances = [max(pad_hi_m[i] - cmax_mapped[i], cmin_mapped[i] - pad_lo_m[i]) for i in range(3)]
             positive = [distance for distance in distances if distance > tol]
             gmsh.model.mesh.field.setNumber(field_id, "Thickness", min(positive) if positive else base_size * 2)
             fields.append(field_id)
@@ -1534,6 +1774,13 @@ except Exception as _e:
         gmsh.model.mesh.clear()
         # Re-do curve transfinite (already set)
         # Just remove all volume transfinite by not re-setting them -> generate should succeed
+        gmsh.model.mesh.generate(dim)
+    elif any_round and ('plc error' in str(_e).lower() or 'intersect' in str(_e).lower()):
+        print(f"  WARNING: Gmsh surface/edge intersection on curved+fracture geometry ({_e}); retrying with MeshAdapt + curvature refinement...")
+        gmsh.model.mesh.clear()
+        gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 18)
+        gmsh.option.setNumber("Mesh.Algorithm", 1)
         gmsh.model.mesh.generate(dim)
     else:
         raise
@@ -1670,12 +1917,25 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
             e_nodes = elements[e_id]['nodes']
             valid = [n for n in e_nodes if n in nodes]
             if valid:
-                cx = sum(nodes[n][0] for n in valid) / len(valid)
-                cy = sum(nodes[n][1] for n in valid) / len(valid)
-                cz = sum(nodes[n][2] for n in valid) / len(valid)
-                if is_2d: cx, cy, cz = map_3d(cx, cy)
-                coords = [cx, cy, cz]
-                hit = next((i for i, (bmin, bmax, _, _) in enumerate(domain_boxes) if all(bmin[j]-tol_c <= coords[j] <= bmax[j]+tol_c for j in (kept_axes if is_2d else range(3)))), None)
+                cx_raw = sum(nodes[n][0] for n in valid) / len(valid)
+                cy_raw = sum(nodes[n][1] for n in valid) / len(valid)
+                cz_raw = sum(nodes[n][2] for n in valid) / len(valid)
+                coords = list(map_3d(cx_raw, cy_raw)) if is_2d else [cx_raw, cy_raw, cz_raw]
+                coords_m = [cx_raw, cy_raw, 0.0] if is_2d else coords
+                hit = None
+                for _i, _spec in enumerate(round_specs):
+                    if _spec is None:
+                        bmin, bmax = domain_boxes[_i][0], domain_boxes[_i][1]
+                        if all(bmin[j]-tol_c <= coords[j] <= bmax[j]+tol_c for j in (kept_axes if is_2d else range(3))):
+                            hit = _i
+                            break
+                    else:
+                        _axb = _spec.get('axial_bounds')
+                        if _axb is not None and not (_axb[0] - tol_c <= coords[_spec['axis']] <= _axb[1] + tol_c):
+                            continue
+                        if _round_point_radius(coords_m, _spec) <= _spec['radius'] + tol_c:
+                            hit = _i
+                            break
                 if hit is not None:
                     if numbered_sets: new_bd.setdefault(hit, set()).add(e_id)
                     else: new_bd.add(e_id)

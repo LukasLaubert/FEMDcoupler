@@ -3,6 +3,7 @@ import glob
 import random
 import traceback
 import math
+import bisect
 import sys
 import json
 import time
@@ -508,7 +509,12 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
                                 in_cut_width, in_cut_shift,
                                 in_notch_width, in_notch_normal, in_notch_plane,
                                 in_notch_shift, in_notch_depth,
-                                remove_shape, tol_val, notch_source_box=None):
+                                remove_shape, tol_val, notch_source_box=None, drop_axis=None):
+    if remove_shape is None:
+        remove_shape = 'ellipse'
+    remove_shape = str(remove_shape).lower()
+    if remove_shape not in ('cube', 'ellipse'):
+        raise ValueError("Invalid md_remove_shape {!r}; use 'cube' or 'ellipse'.".format(remove_shape))
     atom_ids_to_delete = set()
     axes_map = {0: 'x', 1: 'y', 2: 'z'}
     npg = {} # notch_params_geom dictionary
@@ -529,14 +535,17 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
                 min_coord_cut = center_overall_cut + cs_val - ct_val / 2.0
                 max_coord_cut = center_overall_cut + cs_val + ct_val / 2.0
                 cut_params_by_dim[axis_char] = {'min': min_coord_cut, 'max': max_coord_cut, 'thick': ct_val, 'center': center_overall_cut + cs_val}
-        if num_active_cut_dims >= 2: 
+        cut_test_dims = [axes_map[i] for i in range(3) if axes_map[i] in cut_params_by_dim and i != drop_axis]
+        if len(cut_test_dims) >= 1:
             is_cut_active_for_md = True
+            # A cut with one modeled width is a through slab in MD too
+            if num_active_cut_dims == 1:
+                print("INFO: Cut has one modeled axis. MD removes the matching through slab.")
         elif num_active_cut_dims == 1:
-            print("INFO: Cut defined in only 1D. MD atoms will not be removed for this cut.")
+            print("INFO: Cut is only on the dropped 2D axis. MD atoms will not be removed for this cut.")
 
     is_notch_active_for_md = False
     if in_notch_width is not None:
-        is_notch_active_for_md = True
         nt_val = abs(in_notch_width)
         if nt_val < tol_val: nt_val = tol_val
         
@@ -564,69 +573,62 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
         npg['shifted_center_N'] = center_N_overall_box + ns_val
         npg['half_thick_N'] = nt_val / 2.0
 
-        notch_box = notch_source_box or lammps_data_box_dims
-        surface_P_md = notch_box[plane_param_ax_char][1] if is_plane_pos_side else notch_box[plane_param_ax_char][0]
-        dim_P_md = notch_box[plane_param_ax_char][1] - notch_box[plane_param_ax_char][0]
-        actual_depth_for_md_removal = 0
+        d_lo, d_hi = lammps_data_box_dims[plane_param_ax_char][0], lammps_data_box_dims[plane_param_ax_char][1]
+        surface_P_overall = overall_md_bounds[plane_param_ax_char + ('_max' if is_plane_pos_side else '_min')]
+        dim_P_overall = overall_md_bounds[plane_param_ax_char + '_max'] - overall_md_bounds[plane_param_ax_char + '_min']
 
         if nd_user is None:
-            actual_depth_for_md_removal = dim_P_md / 2.0
+            notch_box = notch_source_box or lammps_data_box_dims
+            notch_tip = (notch_box[plane_param_ax_char][0] + notch_box[plane_param_ax_char][1]) / 2.0
         else:
-            surface_P_overall = overall_md_bounds[plane_param_ax_char + '_max'] if is_plane_pos_side else overall_md_bounds[plane_param_ax_char + '_min']
-            dim_P_overall = overall_md_bounds[plane_param_ax_char + '_max'] - overall_md_bounds[plane_param_ax_char + '_min']
-            
-            depth_value_from_overall_surface = abs(nd_user)
-            depth_value_from_overall_surface = min(depth_value_from_overall_surface, dim_P_overall) 
-            notch_tip_coord_overall = (surface_P_overall - depth_value_from_overall_surface) if is_plane_pos_side else (surface_P_overall + depth_value_from_overall_surface)
+            d_clamped = min(abs(nd_user), dim_P_overall)
+            notch_tip = (surface_P_overall - d_clamped) if is_plane_pos_side else (surface_P_overall + d_clamped)
 
-            if is_plane_pos_side:
-                actual_depth_for_md_removal = surface_P_md - notch_tip_coord_overall
-                actual_depth_for_md_removal = min(actual_depth_for_md_removal, surface_P_md - notch_box[plane_param_ax_char][0]) 
-            else: 
-                actual_depth_for_md_removal = notch_tip_coord_overall - surface_P_md
-                actual_depth_for_md_removal = min(actual_depth_for_md_removal, notch_box[plane_param_ax_char][1] - surface_P_md) 
-            actual_depth_for_md_removal = max(0, actual_depth_for_md_removal) 
+        d_entry = d_hi if is_plane_pos_side else d_lo
+        penetration = (d_entry - notch_tip) if is_plane_pos_side else (notch_tip - d_entry)
 
-        npg['use_rect_lead_in'] = False
-        if remove_shape == 'ellipse':
-            ellipse_depth = max(actual_depth_for_md_removal, tol_val * 1e-2)
-            ellipse_base = surface_P_md
-            
-            if bridge_thickness > 0:
-                npg['use_rect_lead_in'] = True
-                if is_plane_pos_side:
-                    npg['rect_lead_in_max_P'] = surface_P_md
-                    npg['rect_lead_in_min_P'] = surface_P_md - bridge_thickness
-                    ellipse_base = npg['rect_lead_in_min_P']
+        if penetration > 0.0:
+            is_notch_active_for_md = True
+            npg['use_rect_lead_in'] = False
+            npg['use_ellipse_tip'] = False
+            if remove_shape == 'ellipse':
+                if penetration >= (d_hi - d_lo) - tol_val:
+                    # Notch passes completely through this MD domain (e.g., spanning multiple domains)
+                    npg['use_rect_lead_in'] = True
+                    npg['rect_lead_in_min_P'] = d_lo if is_plane_pos_side else surface_P_overall
+                    npg['rect_lead_in_max_P'] = surface_P_overall if is_plane_pos_side else d_hi
                 else:
-                    npg['rect_lead_in_min_P'] = surface_P_md
-                    npg['rect_lead_in_max_P'] = surface_P_md + bridge_thickness
-                    ellipse_base = npg['rect_lead_in_max_P']
-                ellipse_depth = max(0, ellipse_depth - bridge_thickness)
-            
-            npg['ellipse_semi_axis_P'] = ellipse_depth
-            npg['ellipse_center_P_on_surface'] = ellipse_base
-        
-        if is_plane_pos_side:
-            npg['cube_plane_min'] = surface_P_md - actual_depth_for_md_removal
-            npg['cube_plane_max'] = overall_md_bounds[plane_param_ax_char + '_max'] if notch_source_box else surface_P_md
-        else:
-            npg['cube_plane_min'] = overall_md_bounds[plane_param_ax_char + '_min'] if notch_source_box else surface_P_md
-            npg['cube_plane_max'] = surface_P_md + actual_depth_for_md_removal
-        if notch_source_box and remove_shape == 'ellipse':
-            npg['use_rect_lead_in'] = True
+                    lead_in = min(bridge_thickness, penetration) if bridge_thickness > 0 else 0.0
+                    if lead_in > 0.0:
+                        npg['use_rect_lead_in'] = True
+                        if is_plane_pos_side:
+                            npg['rect_lead_in_min_P'] = d_entry - lead_in
+                            npg['rect_lead_in_max_P'] = surface_P_overall
+                        else:
+                            npg['rect_lead_in_min_P'] = surface_P_overall
+                            npg['rect_lead_in_max_P'] = d_entry + lead_in
+                    ellipse_base = (d_entry - lead_in) if is_plane_pos_side else (d_entry + lead_in)
+                    ellipse_depth = max(0.0, penetration - lead_in)
+                    if ellipse_depth > tol_val:
+                        npg['use_ellipse_tip'] = True
+                        npg['ellipse_semi_axis_P'] = ellipse_depth
+                        npg['ellipse_center_P_on_surface'] = ellipse_base
+                    elif not npg['use_rect_lead_in']:
+                        npg['use_ellipse_tip'] = True
+                        npg['ellipse_semi_axis_P'] = max(penetration, tol_val * 1e-2)
+                        npg['ellipse_center_P_on_surface'] = d_entry
+
             if is_plane_pos_side:
-                npg['rect_lead_in_max_P'] = overall_md_bounds[plane_param_ax_char + '_max']
-                npg['rect_lead_in_min_P'] = min(npg['rect_lead_in_min_P'], surface_P_md)
+                npg['cube_plane_min'] = max(notch_tip, d_lo)
+                npg['cube_plane_max'] = surface_P_overall
             else:
-                npg['rect_lead_in_min_P'] = overall_md_bounds[plane_param_ax_char + '_min']
-                npg['rect_lead_in_max_P'] = max(npg['rect_lead_in_max_P'], surface_P_md)
-        
-        npg['cube_normal_min'] = npg['shifted_center_N'] - npg['half_thick_N']
-        npg['cube_normal_max'] = npg['shifted_center_N'] + npg['half_thick_N']
-        
-        npg['third_axis_min_extrude'] = lammps_data_box_dims[third_axis_char][0]
-        npg['third_axis_max_extrude'] = lammps_data_box_dims[third_axis_char][1]
+                npg['cube_plane_min'] = surface_P_overall
+                npg['cube_plane_max'] = min(notch_tip, d_hi)
+
+            npg['cube_normal_min'] = npg['shifted_center_N'] - npg['half_thick_N']
+            npg['cube_normal_max'] = npg['shifted_center_N'] + npg['half_thick_N']
+            npg['third_axis_min_extrude'] = lammps_data_box_dims[third_axis_char][0]
+            npg['third_axis_max_extrude'] = lammps_data_box_dims[third_axis_char][1]
 
 
     for atom in atoms_list:
@@ -637,26 +639,26 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
         if is_cut_active_for_md:
             in_cut_region_current_atom = True 
             if remove_shape == 'cube':
-                for dim_char, params in cut_params_by_dim.items():
+                for dim_char in cut_test_dims:
+                    params = cut_params_by_dim[dim_char]
                     if not (params['min'] - tol_val <= atom_coords_map[dim_char] <= params['max'] + tol_val):
                         in_cut_region_current_atom = False; break
             elif remove_shape == 'ellipse':
                 ellipse_sum = 0.0
-                active_ellipse_dims = [d for d in ['x', 'y', 'z'] if d in cut_params_by_dim]
+                active_ellipse_dims = [d for d in cut_test_dims if d in cut_params_by_dim]
                 valid_ellipse_cut = True
                 for dim_char_check in active_ellipse_dims:
                     if cut_params_by_dim[dim_char_check]['thick'] / 2.0 < tol_val:
                         valid_ellipse_cut = False; break
-                
                 if not valid_ellipse_cut: 
                     in_cut_region_current_atom = False
-                elif len(active_ellipse_dims) >= 2: 
+                elif len(active_ellipse_dims) >= 1:
+                    # An infinite-sided ellipse collapses to the modeled slab interval
                     for dim_char in active_ellipse_dims:
                         ellipse_sum += math.pow((atom_coords_map[dim_char] - cut_params_by_dim[dim_char]['center']) / (cut_params_by_dim[dim_char]['thick'] / 2.0), 2)
                     if ellipse_sum > 1.0 + tol_val: in_cut_region_current_atom = False
                 else: 
                     in_cut_region_current_atom = False
-            
             if in_cut_region_current_atom: delete_this_atom = True
 
         if not delete_this_atom and is_notch_active_for_md:
@@ -681,7 +683,7 @@ def _identify_atoms_for_removal(atoms_list, overall_md_bounds, lammps_data_box_d
                         if in_rect_N and in_rect_P:
                             in_notch_region_current_atom = True
                     
-                    if not in_notch_region_current_atom:
+                    if not in_notch_region_current_atom and npg.get('use_ellipse_tip', False):
                         surface_P_md_local = npg['ellipse_center_P_on_surface']
                         semi_axis_P_depth_local = npg['ellipse_semi_axis_P']
                         in_depth_region = False
@@ -834,7 +836,9 @@ def _cut_long_bonds_in_non_periodic_dims(parsed_data, fe_min_coords_in, fe_max_c
 # ==============================================================================
 # Anchor region logic
 # ==============================================================================
-def _determine_anchor_regions(box_dims, d_min_coords, d_max_coords, buff_thick, tol_val):
+def _determine_anchor_regions(box_dims, d_min_coords, d_max_coords, buff_thick, tol_val, round_spec=None):
+    if round_spec is not None:
+        return [{'round': True, 'spec': round_spec, 'thickness': buff_thick}]
     regions = []
     if not box_dims or not all(k in box_dims for k in ['x', 'y', 'z']): return regions
     if d_min_coords[0] is not None: regions.append({'dim': 0, 'type': 'min', 'range': [box_dims['x'][0] - tol_val, box_dims['x'][0] + buff_thick + tol_val]})
@@ -848,10 +852,165 @@ def _determine_anchor_regions(box_dims, d_min_coords, d_max_coords, buff_thick, 
 def _is_atom_in_anchor_regions(atom_data, anchor_regions, tol_val):
     coords = [atom_data['x'], atom_data['y'], atom_data['z']]
     for region in anchor_regions:
+        if region.get('round'):
+            if _round_radius_of(coords, region['spec']) >= region['spec']['radius'] - region['thickness'] - tol_val:
+                return True
+            continue
         dim_coord = coords[region['dim']]
         if dim_coord >= region['range'][0] - tol_val and dim_coord <= region['range'][1] + tol_val: 
             return True
     return False
+
+# ==============================================================================
+# Round MD region helpers (md_region_shape = "round")
+# ==============================================================================
+def _round_radius_of(coords, spec):
+    c = spec['center']
+    if spec['kind'] == 'cylinder':
+        return math.sqrt(sum((coords[i] - c[i]) ** 2 for i in spec['cross']))
+    return math.sqrt(sum((coords[i] - c[i]) ** 2 for i in range(3)))
+
+def _round_region_spec(params, box_dims, bridge_thick, tol_val):
+    """Inscribed circle/sphere from the MD box dimensions; None for box regions."""
+    if str(params.get('md_region_shape', 'box')).lower() != 'round':
+        return None
+    axes = ['x', 'y', 'z']
+    is_2d = str(params.get('fe_dimensionality', '3d')).lower() == '2d'
+    fe_min = [None if v is False else v for v in params.get('fe_min_coords', [None, None, None])]
+    fe_max = [None if v is False else v for v in params.get('fe_max_coords', [None, None, None])]
+    if params.get('circular_burrito_radius') is not None:
+        open_axes = [int(params.get('pbc_direction', 3)) - 1]
+    else:
+        open_axes = [i for i in range(3) if fe_min[i] is None or fe_max[i] is None]
+    if is_2d:
+        if params.get('circular_burrito_radius') is not None:
+            axis = int(params.get('pbc_direction', 3)) - 1
+        elif len(open_axes) > 1:
+            raise ValueError("md_region_shape = 'round' does not support sandwich setups (open directions {}); bound all but at most one direction or use 'box'.".format(['xyz'[i] for i in open_axes]))
+        else:
+            falses = [i for i, v in enumerate(fe_min_raw) if v is False] + [i for i, v in enumerate(fe_max_raw) if v is False]
+            falses = sorted(set(falses))
+            if len(falses) == 1:
+                axis = falses[0]
+            elif len(open_axes) == 1:
+                axis = open_axes[0]
+            else:
+                raise ValueError("2D FE with md_region_shape = 'round' needs one dropped axis (False or None bounds).")
+        kind, cross = 'cylinder', [i for i in range(3) if i != axis]
+    elif not open_axes:
+        axis, kind, cross = None, 'sphere', [0, 1, 2]
+    elif len(open_axes) == 1:
+        axis, kind, cross = open_axes[0], 'cylinder', [i for i in range(3) if i != open_axes[0]]
+    else:
+        raise ValueError("md_region_shape = 'round' does not support sandwich setups (open directions {}); bound all but at most one direction or use 'box'.".format(['xyz'[i] for i in open_axes]))
+    center = [(box_dims[axes[i]][0] + box_dims[axes[i]][1]) / 2.0 for i in range(3)]
+    radius = min((box_dims[axes[i]][1] - box_dims[axes[i]][0]) / 2.0 for i in cross)
+    if radius <= bridge_thick + float(tol_val):
+        raise ValueError('Round MD region radius ({:.4f}) must exceed bridge_thickness ({}).'.format(radius, bridge_thick))
+    spec = {'kind': kind, 'center': center, 'radius': radius, 'axis': axis, 'cross': cross, 'is_2d': is_2d}
+    for i in cross:
+        box_dims[axes[i]] = [center[i] - radius, center[i] + radius]
+    print("Round MD region: {} centered at ({:.4f}, {:.4f}, {:.4f}) with radius {:.4f}".format(kind, center[0], center[1], center[2], radius))
+    if axis is not None:
+        print("  cylinder axis: {} (box extent kept at [{:.4f}, {:.4f}])".format(axes[axis].upper(), box_dims[axes[axis]][0], box_dims[axes[axis]][1]))
+    return spec
+
+def _refresh_box_bounds_lines(parsed_data):
+    new_lines = []
+    for line in parsed_data.get('box_bounds_lines', []):
+        if 'xlo xhi' in line:
+            new_lines.append('{:.15g} {:.15g} xlo xhi'.format(parsed_data['box_dims']['x'][0], parsed_data['box_dims']['x'][1]))
+        elif 'ylo yhi' in line:
+            new_lines.append('{:.15g} {:.15g} ylo yhi'.format(parsed_data['box_dims']['y'][0], parsed_data['box_dims']['y'][1]))
+        elif 'zlo zhi' in line:
+            new_lines.append('{:.15g} {:.15g} zlo zhi'.format(parsed_data['box_dims']['z'][0], parsed_data['box_dims']['z'][1]))
+        else:
+            new_lines.append(line)
+    parsed_data['box_bounds_lines'] = new_lines
+
+def _round_divisor_pair(n):
+    best = (n, 1)
+    for n1 in range(1, n + 1):
+        if n % n1 or n1 < n // n1:
+            continue
+        n2 = n // n1
+        if (n1 - n2) < (best[0] - best[1]):
+            best = (n1, n2)
+    return best
+
+def _round_patch_grid(spec, count, thickness, box_dims):
+    count = int(count)
+    if spec['kind'] == 'cylinder':
+        if spec.get('is_2d'):
+            n_sec, n_ax = count, 1
+        else:
+            n_sec, n_ax = _round_divisor_pair(count)
+        axis = spec['axis']
+        z0, z1 = box_dims['xyz'[axis]]
+        z_edges = [z0 + (z1 - z0) * k / float(n_ax) for k in range(n_ax)] + [z1]
+        return {'kind': 'cylinder', 'n_sec': n_sec, 'n_ax': n_ax, 'z_edges': z_edges, 'axis': axis, 'count': n_sec * n_ax}
+    n1, n2 = _round_divisor_pair(count)
+    cos_edges = [-1.0 + 2.0 * k / float(n2) for k in range(n2)] + [1.0]
+    return {'kind': 'sphere', 'n_sec': n1, 'n_ring': n2, 'cos_edges': cos_edges, 'count': n1 * n2}
+
+def _round_patch_keys(grid):
+    keys = []
+    if grid['kind'] == 'cylinder':
+        for i_s in range(grid['n_sec']):
+            a0 = 360.0 * i_s / float(grid['n_sec'])
+            a1 = 360.0 * (i_s + 1) / float(grid['n_sec'])
+            for i_z in range(grid['n_ax']):
+                keys.append(('S{}Z{}'.format(i_s + 1, i_z + 1),
+                             'ang {:.0f}..{:.0f}deg ax {:.3f}..{:.3f}'.format(a0, a1, grid['z_edges'][i_z], grid['z_edges'][i_z + 1])))
+    else:
+        for i_b in range(grid['n_ring']):
+            for i_s in range(grid['n_sec']):
+                keys.append(('B{}S{}'.format(i_b + 1, i_s + 1),
+                             'cos {:.3f}..{:.3f} sector {}/{}'.format(grid['cos_edges'][i_b], grid['cos_edges'][i_b + 1], i_s + 1, grid['n_sec'])))
+    return keys
+
+def _round_patch_of(coords, spec, grid):
+    c = spec['center']
+    if grid['kind'] == 'cylinder':
+        c0, c1 = spec['cross']
+        ang = math.atan2(coords[c1] - c[c1], coords[c0] - c[c0])
+        if ang < 0:
+            ang += 2.0 * math.pi
+        i_s = min(int(ang / (2.0 * math.pi) * grid['n_sec']), grid['n_sec'] - 1)
+        if grid['n_ax'] == 1:
+            return 'S{}Z1'.format(i_s + 1)
+        i_z = min(max(bisect.bisect_right(grid['z_edges'], coords[grid['axis']]) - 1, 0), grid['n_ax'] - 1)
+        return 'S{}Z{}'.format(i_s + 1, i_z + 1)
+    dx, dy, dz = coords[0] - c[0], coords[1] - c[1], coords[2] - c[2]
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    u = dz / dist if dist > 1e-30 else 1.0
+    i_b = min(max(bisect.bisect_right(grid['cos_edges'], u) - 1, 0), grid['n_ring'] - 1)
+    ang = math.atan2(dy, dx)
+    if ang < 0:
+        ang += 2.0 * math.pi
+    i_s = min(int(ang / (2.0 * math.pi) * grid['n_sec']), grid['n_sec'] - 1)
+    return 'B{}S{}'.format(i_b + 1, i_s + 1)
+
+def _perform_round_anchor_correction(new_anchors_list, spec, grid):
+    buckets = {}
+    for idx, anchor in enumerate(new_anchors_list):
+        key = _round_patch_of([anchor['x'], anchor['y'], anchor['z']], spec, grid)
+        buckets.setdefault(key, []).append(idx)
+    entries = _round_patch_keys(grid)
+    target = min([len(buckets.get(_k, [])) for _k, _ in entries] or [0])
+    indices_to_remove = set()
+    if grid['kind'] == 'cylinder':
+        lines = ['  Cylinder bridge ring split into {} angular x {} axial = {} equal-volume patches:'.format(grid['n_sec'], grid['n_ax'], grid['count'])]
+    else:
+        lines = ['  Sphere bridge shell split into {} equal-solid-angle rings x {} sectors = {} equal-volume patches:'.format(grid['n_ring'], grid['n_sec'], grid['count'])]
+    for key, desc in entries:
+        holders = buckets.get(key, [])
+        victims = random.sample(holders, len(holders) - target) if len(holders) > target else []
+        indices_to_remove.update(victims)
+        lines.append('    Patch {:>6} ({}): {} anchors{}'.format(key, desc, len(holders) - len(victims),
+                                                               ' [-{} pruned]'.format(len(victims)) if victims else ''))
+    lines.append('  Summary: {} anchors in {} patches, target {}, {} pruned to restore symmetry.'.format(len(new_anchors_list), len(entries), target, len(indices_to_remove)))
+    return indices_to_remove, '\n'.join(lines)
 
 # ==============================================================================
 # File writer
@@ -1099,11 +1258,12 @@ def run_anchor_cut_process():
     script_dir = os.getcwd()
     
     # Early LAMMPS validation
-    if (lammps_minimization or lammps_equilibration) and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
+    if (lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round' and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
         from create_lammps_preprocess import validate_lammps
         validate_lammps(lammps_local_command)
         sys.stdout.flush()
     try:
+        _domain_log = " [domain {}]".format(domain_index) if domain_index is not None else ""
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
         parsed_data = _parse_lammps_data_simplified(input_file)
 
@@ -1144,6 +1304,10 @@ def run_anchor_cut_process():
             print("  Updated fe_min_coords: {}".format(fe_min_coords))
             print("  Updated fe_max_coords: {}".format(fe_max_coords))
 
+        md_round_spec = _round_region_spec(params, parsed_data['box_dims'], bridge_thickness, tol)
+        if md_round_spec is not None:
+            _refresh_box_bounds_lines(parsed_data)
+
         print("Initial atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
             len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
             len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
@@ -1167,8 +1331,14 @@ def run_anchor_cut_process():
             None, notch_normal, notch_plane, notch_shift, notch_depth,  # no notch (notch_width=None)
             md_remove_shape, tol
         )
+        if md_round_spec is not None:
+            _limit = md_round_spec['radius'] + max(tol, 1e-9)
+            _outside = set(atom['id'] for atom in parsed_data['atoms'] if _round_radius_of([atom['x'], atom['y'], atom['z']], md_round_spec) > _limit)
+            if _outside:
+                print("Round MD region: {} atoms fall outside the inscribed {} (radius {:.4f}).".format(len(_outside), md_round_spec['kind'], md_round_spec['radius']))
+            atom_ids_to_delete = set(atom_ids_to_delete) | _outside
         if atom_ids_to_delete:
-            print("Marked {} atoms for deletion (boundary removal).".format(len(atom_ids_to_delete)))
+            print("Marked {} atoms for deletion (boundary removal).{}".format(len(atom_ids_to_delete), _domain_log))
 
         current_atoms = [atom for atom in parsed_data['atoms'] if atom['id'] not in atom_ids_to_delete]
         parsed_data['atoms'] = current_atoms
@@ -1182,9 +1352,9 @@ def run_anchor_cut_process():
         if parsed_data.get('velocities'):
             parsed_data['velocities'] = [v for v in parsed_data['velocities'] if v[0] not in atom_ids_to_delete]
 
-        print("After boundary removal: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
+        print("After boundary removal: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}{}".format(
             len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
-            len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
+            len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[])), _domain_log
         ))
 
         if truncate_chains:
@@ -1195,7 +1365,7 @@ def run_anchor_cut_process():
 
         if remove_bridge_interactions:
             print("remove_bridge_interactions is True. Removing interactions within bridge region.")
-            bridge_regions_def = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
+            bridge_regions_def = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol, md_round_spec)
             
             bridge_atom_ids = set()
             for atom in parsed_data['atoms']:
@@ -1232,7 +1402,7 @@ def run_anchor_cut_process():
             atom_id_map = {a['id']: a for a in parsed_data['atoms']}
             bridge_regions_cleanup = []
             if remove_bridge_interactions:
-                bridge_regions_cleanup = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
+                bridge_regions_cleanup = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol, md_round_spec)
 
             # 1. Build Adjacency Graph from currently surviving bonds
             adj = {atom['id']: set() for atom in parsed_data['atoms']}
@@ -1303,7 +1473,12 @@ def run_anchor_cut_process():
         # ==================================================================
         # LAMMPS PREPROCESSING (optional energy minimization and/or equilibration)
         # ==================================================================
-        if lammps_minimization or lammps_equilibration:
+        _skip_pre = bool((lammps_minimization or lammps_equilibration) and md_round_spec is not None)
+        if _skip_pre:
+            print("WARNING: LAMMPS preprocessing is skipped for md_region_shape = 'round' (not supported yet).")
+            params['lammps_preprocessing_skipped'] = 'round_md'
+
+        if (lammps_minimization or lammps_equilibration) and not _skip_pre:
             from create_lammps_preprocess import run_lammps_preprocess
 
             print("\n" + "="*50)
@@ -1422,6 +1597,13 @@ def run_anchor_cut_process():
                 shared_bounds = {axis + side: (lo[i] if side == '_min' else hi[i]) for i, axis in enumerate(axes) for side in ('_min', '_max')}
             else:
                 shared_bounds = overall_md_bounds
+            _drop_axis_2d = None
+            if str(params.get('fe_dimensionality', '3d')).lower() == '2d':
+                if circular_burrito_radius is not None:
+                    _drop_axis_2d = int(pbc_direction) - 1
+                else:
+                    _nones_2d = [i for i in range(3) if fe_min_coords[i] is None or fe_max_coords[i] is None]
+                    _drop_axis_2d = _nones_2d[0] if len(_nones_2d) == 1 else None
             for index, domain in enumerate(fracture_domains):
                 cw = domain.get('cut_width', [None]*3)
                 nw = domain.get('notch_width')
@@ -1437,10 +1619,10 @@ def run_anchor_cut_process():
                 atom_ids_to_delete_2.update(_identify_atoms_for_removal(
                     parsed_data['atoms'], shared_bounds, parsed_data['box_dims'], cw, domain.get('cut_shift', [None]*3),
                     nw, domain.get('notch_normal'), domain.get('notch_plane'), domain.get('notch_shift'), nd,
-                    domain.get('md_remove_shape'), tol, source_box
+                    domain.get('md_remove_shape'), tol, source_box, _drop_axis_2d
                 ))
             if atom_ids_to_delete_2:
-                print("Marked {} atoms for deletion (notch/cut).".format(len(atom_ids_to_delete_2)))
+                print("Marked {} atoms for deletion (notch/cut).{}".format(len(atom_ids_to_delete_2), _domain_log))
 
                 parsed_data['atoms'] = [atom for atom in parsed_data['atoms'] if atom['id'] not in atom_ids_to_delete_2]
 
@@ -1453,9 +1635,9 @@ def run_anchor_cut_process():
                 if parsed_data.get('velocities'):
                     parsed_data['velocities'] = [v for v in parsed_data['velocities'] if v[0] not in atom_ids_to_delete_2]
 
-                print("After notch/cut: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}".format(
+                print("After notch/cut: atoms: {}, bonds: {}, angles: {}, dihedrals: {}, impropers: {}{}".format(
                     len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
-                    len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
+                    len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[])), _domain_log
                 ))
 
             # Small molecule cleanup (2nd pass) — notch/cut may create new orphan fragments
@@ -1465,7 +1647,7 @@ def run_anchor_cut_process():
                 atom_id_map_2 = {a['id']: a for a in parsed_data['atoms']}
                 bridge_regions_cleanup_2 = []
                 if remove_bridge_interactions:
-                    bridge_regions_cleanup_2 = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
+                    bridge_regions_cleanup_2 = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol, md_round_spec)
 
                 adj_2 = {atom['id']: set() for atom in parsed_data['atoms']}
                 if 'bonds' in parsed_data:
@@ -1518,7 +1700,7 @@ def run_anchor_cut_process():
 
         if dpd_thickness is not None and dpd_thickness > 0:
             print("dpd_thickness is active. Re-typing atoms in boundary regions.")
-            dpd_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, dpd_thickness, tol)
+            dpd_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, dpd_thickness, tol, md_round_spec)
             
             atoms_in_dpd_region = []
             original_types_in_dpd = set()
@@ -1596,7 +1778,7 @@ def run_anchor_cut_process():
                             new_parts[new_style_info['first_extra_col_idx'] + i] = old_parts[original_style_info['first_extra_col_idx'] + i]
                     atom['original_parts'] = new_parts
 
-        anchor_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol)
+        anchor_regions = _determine_anchor_regions(parsed_data['box_dims'], fe_min_coords, fe_max_coords, bridge_thickness, tol, md_round_spec)
         new_anchor_atom_objects_for_struct = []
         new_anchor_bonds_data_temp = [] 
 
@@ -1628,22 +1810,38 @@ def run_anchor_cut_process():
                 'min': fe_min_coords[i] is not None,
                 'max': fe_max_coords[i] is not None
             }
-            
-        for sx in [-1, 0, 1]:
-            for sy in [-1, 0, 1]:
-                for sz in [-1, 0, 1]:
-                    if sx == 0 and sy == 0 and sz == 0: continue
-                    anchor_stats[(sx, sy, sz)] = {'total': 0, 'eligible': 0, 'placed': 0}
 
+        round_grid = None
+        if md_round_spec is None:
+            for sx in [-1, 0, 1]:
+                for sy in [-1, 0, 1]:
+                    for sz in [-1, 0, 1]:
+                        if sx == 0 and sy == 0 and sz == 0: continue
+                        anchor_stats[(sx, sy, sz)] = {'total': 0, 'eligible': 0, 'placed': 0}
+        else:
+            if anchor_symmetric_correction is True or (anchor_symmetric_correction not in (False, None, 0) and (isinstance(anchor_symmetric_correction, bool) or not isinstance(anchor_symmetric_correction, int) or anchor_symmetric_correction < 0)):
+                raise ValueError("anchor_symmetric_correction=True is only defined for box MD regions; for md_region_shape = 'round' set a positive integer NUMBER of equal-volume bridge patches (see the comment in FEMDcoupler_params.py).")
+            if anchor_symmetric_correction not in (False, None, 0):
+                round_grid = _round_patch_grid(md_round_spec, anchor_symmetric_correction, bridge_thickness, parsed_data['box_dims'])
+                for _label, _desc in _round_patch_keys(round_grid):
+                    anchor_stats[_label] = {'total': 0, 'eligible': 0, 'placed': 0}
+            else:
+                anchor_stats['ring'] = {'total': 0, 'eligible': 0, 'placed': 0}
+        
         eligible_set = set(anchor_eligible_types) if anchor_eligible_types is not None else None
         
         anchor_signature_map = [] 
 
         for atom_obj in parsed_data['atoms']: 
             coords = [atom_obj['x'], atom_obj['y'], atom_obj['z']]
-            sig = _get_atom_region_signature(coords, parsed_data['box_dims'], bridge_thickness, tol, active_sides_map)
+            if md_round_spec is None:
+                sig = _get_atom_region_signature(coords, parsed_data['box_dims'], bridge_thickness, tol, active_sides_map)
+                in_region = sig != (0, 0, 0)
+            else:
+                in_region = _is_atom_in_anchor_regions(atom_obj, anchor_regions, tol)
+                sig = _round_patch_of(coords, md_round_spec, round_grid) if round_grid is not None else 'ring'
             
-            if sig != (0, 0, 0):
+            if in_region:
                 anchor_stats['All']['total'] += 1
                 anchor_stats[sig]['total'] += 1
                 
@@ -1695,14 +1893,21 @@ def run_anchor_cut_process():
         # ======================================================================
         if anchor_symmetric_correction and num_anchors_placed > 0:
             print("Applying symmetric anchor correction...")
-            indices_to_discard, correction_report = _perform_symmetric_anchor_correction(
-                new_anchor_atom_objects_for_struct,
-                parsed_data['box_dims'],
-                bridge_thickness,
-                fe_min_coords, 
-                fe_max_coords,
-                tol
-            )
+            if md_round_spec is None:
+                indices_to_discard, correction_report = _perform_symmetric_anchor_correction(
+                    new_anchor_atom_objects_for_struct,
+                    parsed_data['box_dims'],
+                    bridge_thickness,
+                    fe_min_coords, 
+                    fe_max_coords,
+                    tol
+                )
+            elif round_grid is not None:
+                indices_to_discard, correction_report = _perform_round_anchor_correction(
+                    new_anchor_atom_objects_for_struct, md_round_spec, round_grid
+                )
+            else:
+                indices_to_discard, correction_report = set(), "  No patch grid requested; bridge anchors stay unbalanced."
             
             if indices_to_discard:
                 # Update stats by removing counts for discarded anchors
@@ -1861,7 +2066,7 @@ def run_anchor_cut_process():
             len(parsed_data['atoms']), len(parsed_data['bonds']), len(parsed_data.get('angles',[])),
             len(parsed_data.get('dihedrals',[])), len(parsed_data.get('impropers',[]))
         ))
-        print("Output written to: {}".format(output_path))
+        print("Output written to: {}{}".format(output_path, _domain_log))
 
     except Exception as e:
         print("Error during MD data modification: {}".format(e))

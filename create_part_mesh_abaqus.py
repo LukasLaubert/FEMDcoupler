@@ -232,6 +232,157 @@ def map_2d_to_3d(coords_2d, dropped_axis_val=0.0):
     coords_3d[dropped_axis] = dropped_axis_val
     return coords_3d
 
+# --- Round MD regions (md_region_shape = "round") ---
+round_specs = []
+
+def _round_dist_part(point, spec):
+    axes = [0, 1] if spec['is_2d'] else spec['cross']
+    return math.sqrt(sum([(point[i] - spec['center'][i]) ** 2 for i in axes]))
+
+def _round_pts_inside(pts_part, pts_3d, spec, max_r, tol_v):
+    if not pts_part:
+        return False
+    axb = spec.get('axial_bounds')
+    if axb is not None:
+        ax = spec['axis']
+        for p3 in pts_3d:
+            if p3[ax] < axb[0] - tol_v or p3[ax] > axb[1] + tol_v:
+                return False
+    for pp in pts_part:
+        if _round_dist_part(pp, spec) > max_r + tol_v:
+            return False
+    return True
+
+def _item_sample_points(part_obj, item, is_2d, dropped_center):
+    pts_part = []
+    try:
+        pts_part.append(tuple(item.pointOn[0]))
+    except Exception:
+        pass
+    try:
+        for _vi in item.getVertices():
+            pts_part.append(tuple(part_obj.vertices[_vi].pointOn[0]))
+    except Exception:
+        pass
+    try:
+        for _ei in item.getEdges():
+            pts_part.append(tuple(part_obj.edges[_ei].pointOn[0]))
+    except Exception:
+        pass
+    if not is_2d:
+        try:
+            for _fi in item.getFaces():
+                pts_part.append(tuple(part_obj.faces[_fi].pointOn[0]))
+        except Exception:
+            pass
+    if is_2d:
+        pts_3d = [tuple(map_2d_to_3d((p[0], p[1]), dropped_axis_val=dropped_center)) for p in pts_part]
+    else:
+        pts_3d = [(p[0], p[1], p[2]) for p in pts_part]
+    return pts_3d, pts_part
+
+def _domain_shapes(params, count):
+    """Per-domain md_region_shape (per-domain override wins over the global value)."""
+    doms = params.get('md_fracture_domains') or params.get('md_domains') or []
+    global_shape = str(params.get('md_region_shape', 'box')).lower()
+    shapes = []
+    for index in range(count):
+        shape = str((doms[index] if index < len(doms) else {}).get('md_region_shape', global_shape)).lower()
+        if shape not in ('box', 'round'):
+            raise ValueError("Invalid md_region_shape {!r}; use 'box' or 'round'.".format(shape))
+        shapes.append(shape)
+    return shapes
+
+def _resolve_round_specs(params, boxes, is_2d_mode, drop_ax, bridge_t, tol_v):
+    """Per-domain round descriptors in part coordinates; None for box domains."""
+    shapes = _domain_shapes(params, len(boxes))
+    if 'round' not in shapes:
+        return [None] * len(boxes)
+    fe_lo = [None if v is False else v for v in fe_min_coords]
+    fe_hi = [None if v is False else v for v in fe_max_coords]
+    if params.get('circular_burrito_radius') is not None:
+        open_axes = [int(params.get('pbc_direction', 3)) - 1]
+    else:
+        open_axes = [i for i in range(3) if fe_lo[i] is None or fe_hi[i] is None]
+    if len(open_axes) > 1:
+        raise ValueError("md_region_shape = 'round' does not support sandwich setups (open directions {}); bound all but at most one FE direction or use 'box'.".format(['xyz'[i] for i in open_axes]))
+    if is_2d_mode:
+        axis, kind = drop_ax, 'cylinder'
+    elif not open_axes:
+        axis, kind = None, 'sphere'
+    else:
+        axis, kind = open_axes[0], 'cylinder'
+    specs = []
+    for index, box in enumerate(boxes):
+        if shapes[index] != 'round':
+            specs.append(None)
+            continue
+        center = [(box['xyz'[i] + 'lo'] + box['xyz'[i] + 'hi']) / 2.0 for i in range(3)]
+        cross = [i for i in range(3) if i != axis] if axis is not None else [0, 1, 2]
+        radius = min([(box['xyz'[i] + 'hi'] - box['xyz'[i] + 'lo']) / 2.0 for i in cross])
+        if radius <= bridge_t + tol_v:
+            raise ValueError('Round MD region radius ({:.4f}) of domain {} must exceed bridge_thickness ({}).'.format(radius, index + 1, bridge_t))
+        if is_2d_mode:
+            specs.append({'kind': 'cylinder', 'center': map_3d_to_2d(center), 'radius': radius, 'axis': 2, 'cross': [0, 1], 'is_2d': True, 'axial_bounds': None})
+        else:
+            axb = (box['xyz'[axis] + 'lo'], box['xyz'[axis] + 'hi']) if axis is not None else None
+            specs.append({'kind': kind, 'center': center, 'radius': radius, 'axis': axis, 'cross': cross, 'is_2d': False, 'axial_bounds': axb})
+    for index, spec in enumerate(specs):
+        if spec is not None:
+            print("Round MD region {}: {} centered at {} radius {:.4f}".format(index + 1, spec['kind'], tuple([round(_c, 4) for _c in spec['center']]), spec['radius']))
+    return specs
+
+def _add_round_tool_instances(model_obj, asm, name_prefix, idx, spec, bridge_t, full_bridge, instances_to_merge):
+    is_2d = spec['is_2d']
+    radii = [('i', spec['radius'] - bridge_t)]
+    if full_bridge:
+        radii.append(('o', spec['radius']))
+    depth = (spec['axial_bounds'][1] - spec['axial_bounds'][0]) if (spec['kind'] == 'cylinder' and not is_2d) else None
+    for tag_k, radius in radii:
+        tname = _to_native_str((name_prefix[:24] + '_rt{}_{}'.format(idx, tag_k))[:38])
+        if tname in model_obj.parts:
+            del model_obj.parts[tname]
+        tp = model_obj.Part(name=tname, dimensionality=TWO_D_PLANAR if is_2d else THREE_D, type=DEFORMABLE_BODY)
+        sk_name = _to_native_str(tname + '_sk')
+        if sk_name in model_obj.sketches:
+            del model_obj.sketches[sk_name]
+        if is_2d:
+            sk = model_obj.ConstrainedSketch(name=sk_name, sheetSize=max(4.0 * spec['radius'], 200.0))
+            sk.CircleByCenterPerimeter(center=(spec['center'][0], spec['center'][1]), point1=(spec['center'][0] + radius, spec['center'][1]))
+            tp.BaseShell(sketch=sk)
+        elif spec['kind'] == 'sphere':
+            sk = model_obj.ConstrainedSketch(name=sk_name, sheetSize=2.4 * radius)
+            sk.ConstructionLine(point1=(0.0, -1.2 * radius), point2=(0.0, 1.2 * radius))
+            sk.ArcByCenterEnds(center=(0.0, 0.0), point1=(0.0, radius), point2=(0.0, -radius), direction=CLOCKWISE)
+            sk.Line(point1=(0.0, -radius), point2=(0.0, radius))
+            tp.BaseSolidRevolve(sketch=sk, angle=360.0, flipRevolveDirection=OFF)
+        else:
+            sk = model_obj.ConstrainedSketch(name=sk_name, sheetSize=2.4 * radius)
+            sk.CircleByCenterPerimeter(center=(0.0, 0.0), point1=(radius, 0.0))
+            tp.BaseSolidExtrude(sketch=sk, depth=depth)
+        if sk_name in model_obj.sketches:
+            del model_obj.sketches[sk_name]
+        inst_name = _to_native_str((tname[:35] + '_1')[:38])
+        if inst_name in asm.instances:
+            del asm.instances[inst_name]
+        inst = asm.Instance(name=inst_name, part=tp, dependent=ON)
+        if not is_2d and spec['kind'] == 'cylinder':
+            ax = spec['axis']
+            if ax == 0:
+                asm.rotate(instanceList=(inst_name,), axisPoint=(0.0, 0.0, 0.0), axisDirection=(0.0, 1.0, 0.0), angle=90.0)
+            elif ax == 1:
+                asm.rotate(instanceList=(inst_name,), axisPoint=(0.0, 0.0, 0.0), axisDirection=(1.0, 0.0, 0.0), angle=-90.0)
+        if is_2d:
+            shift = (0.0, 0.0, 0.0)
+        elif spec['kind'] == 'sphere':
+            shift = tuple(spec['center'])
+        else:
+            shift = list(spec['center'])
+            shift[spec['axis']] -= depth / 2.0
+        if any([abs(v) > 1e-12 for v in shift]):
+            asm.translate(instanceList=(inst_name,), vector=tuple(shift))
+        instances_to_merge.append(inst)
+
 bridge_thickness = params['bridge_thickness']
 default_mesh_size = params['default_mesh_size']
 mesh_coarsening_factor = params.get('mesh_coarsening_factor', None)
@@ -261,8 +412,13 @@ notch_plane = params['notch_plane']
 notch_shift = params['notch_shift']
 notch_depth = params['notch_depth']
 
-if fe_dimensionality == '2d' and notch_width is not None and (notch_normal - 1) == dropped_axis:
-    raise ValueError("Cannot place a notch along the dropped 2D axis (notch_normal = {}).".format(notch_normal))
+_nw_list = notch_width if isinstance(notch_width, list) else [notch_width]
+_nn_list = notch_normal if isinstance(notch_normal, list) else [notch_normal]
+if len(_nn_list) == 1 and len(_nw_list) > 1:
+    _nn_list = _nn_list * len(_nw_list)
+for _nw_item, _nn_item in zip(_nw_list, _nn_list):
+    if fe_dimensionality == '2d' and _nw_item is not None and _nn_item is not None and (_nn_item - 1) == dropped_axis:
+        raise ValueError("Cannot place a notch along the dropped 2D axis (notch_normal = {}).".format(_nn_item))
 
 # --- Implement ACIS Engine Auto-Scaling ---
 # Abaqus ACIS engine fails (Extrude/getByBoundingBox) for coordinates > ~100,000.
@@ -291,11 +447,17 @@ if scale_factor != 1.0:
     default_mesh_size *= scale_factor
     tol = max(tol * scale_factor, 1e-6)
     
-    if cut_width is not None: cut_width = [c * scale_factor if c is not None else None for c in cut_width]
-    if cut_shift is not None: cut_shift = [c * scale_factor if c is not None else None for c in cut_shift]
-    if notch_width is not None: notch_width *= scale_factor
-    if notch_shift is not None: notch_shift *= scale_factor
-    if notch_depth is not None: notch_depth *= scale_factor
+    def _scale_opt(v):
+        if v is None:
+            return None
+        if isinstance(v, list):
+            return [_scale_opt(item) for item in v]
+        return v * scale_factor
+    if cut_width is not None: cut_width = _scale_opt(cut_width)
+    if cut_shift is not None: cut_shift = _scale_opt(cut_shift)
+    if notch_width is not None: notch_width = _scale_opt(notch_width)
+    if notch_shift is not None: notch_shift = _scale_opt(notch_shift)
+    if notch_depth is not None: notch_depth = _scale_opt(notch_depth)
 
 # Convert unicode from JSON to standard strings for Abaqus API
 output_file = params['output_file'].encode('utf-8') if sys.version_info[0] < 3 else params['output_file']
@@ -308,7 +470,7 @@ do_equil = bool(params.get('lammps_equilibration', False))
 
 if params.get('md_domain_bounds'):
     lammps_file = None
-elif do_pre or do_post or do_equil:
+elif (do_pre or do_post or do_equil) and str(params.get('md_region_shape', 'box')).lower() != 'round':
     # Determine the expected processed file path
     output_file_base = output_file
     
@@ -486,7 +648,8 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
 
         current_phys_partitions = [part_min_coord, part_max_coord]
 
-        if sectioning_param != 'csg' or _file_mode:  # imports always use datum sectioning: need MD/lammps planes to split the CAD solid into MD/FE cells
+        _specs_here = globals().get('round_specs') or []
+        if (sectioning_param != 'csg' or _file_mode) and not any(_specs_here):  # imports always use datum sectioning: need MD/lammps planes to split the CAD solid into MD/FE cells
             if md_iface_min > part_min_coord + tol_calc and md_iface_min < part_max_coord - tol_calc:
                 current_phys_partitions.append(md_iface_min)
             if md_iface_max < part_max_coord - tol_calc and md_iface_max > part_min_coord + tol_calc:
@@ -525,17 +688,17 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
 
                     cs_val = f_cut_s[i_axis] if (f_cut_s and i_axis < len(f_cut_s) and f_cut_s[i_axis] is not None) else 0.0
 
-                    part_min = overall_part_bounds[axis_char_loop + '_min']
-                    part_max = overall_part_bounds[axis_char_loop + '_max']
+                    part_min = boun_set_bounds[axis_char_loop + '_min']
+                    part_max = boun_set_bounds[axis_char_loop + '_max']
                     center = (part_min + part_max) / 2.0
 
                     p1 = center + cs_val - ct_val / 2.0
                     p2 = center + cs_val + ct_val / 2.0
 
-                    is_csg_rectangular = (sectioning_param == 'csg' and circular_burrito_radius is None)
-                    if p1 > part_min + tol_calc and p1 < part_max - tol_calc:
+                    is_csg_rectangular = (sectioning_param == 'csg' and circular_burrito_radius is None and not _file_mode)
+                    if p1 > overall_part_bounds[axis_char_loop + '_min'] + tol_calc and p1 < overall_part_bounds[axis_char_loop + '_max'] - tol_calc:
                         if not is_csg_rectangular: physical_partition_coords[axis_char_loop].append(p1)
-                    if p2 > part_min + tol_calc and p2 < part_max - tol_calc:
+                    if p2 > overall_part_bounds[axis_char_loop + '_min'] + tol_calc and p2 < overall_part_bounds[axis_char_loop + '_max'] - tol_calc:
                         if not is_csg_rectangular: physical_partition_coords[axis_char_loop].append(p2)
 
         f_nw = f_domain.get('notch_width')
@@ -556,19 +719,19 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
             if normal_ax_char == plane_ax_char:
                 raise ValueError("Notch normal ({}) and plane ({}) axes cannot be the same.".format(normal_ax_char, plane_ax_char))
 
-            part_min_n = overall_part_bounds[normal_ax_char + '_min']
-            part_max_n = overall_part_bounds[normal_ax_char + '_max']
+            part_min_n = boun_set_bounds[normal_ax_char + '_min']
+            part_max_n = boun_set_bounds[normal_ax_char + '_max']
             center_n = (part_min_n + part_max_n) / 2.0
             t_p1 = center_n + n_shift_val - n_thick_val / 2.0
             t_p2 = center_n + n_shift_val + n_thick_val / 2.0
-            is_csg_rectangular = (sectioning_param == 'csg' and circular_burrito_radius is None)
-            if t_p1 > part_min_n + tol_calc and t_p1 < part_max_n - tol_calc:
+            is_csg_rectangular = (sectioning_param == 'csg' and circular_burrito_radius is None and not _file_mode)
+            if t_p1 > overall_part_bounds[normal_ax_char + '_min'] + tol_calc and t_p1 < overall_part_bounds[normal_ax_char + '_max'] - tol_calc:
                 if not is_csg_rectangular: physical_partition_coords[normal_ax_char].append(t_p1)
-            if t_p2 > part_min_n + tol_calc and t_p2 < part_max_n - tol_calc:
+            if t_p2 > overall_part_bounds[normal_ax_char + '_min'] + tol_calc and t_p2 < overall_part_bounds[normal_ax_char + '_max'] - tol_calc:
                 if not is_csg_rectangular: physical_partition_coords[normal_ax_char].append(t_p2)
 
-            part_min_p = overall_part_bounds[plane_ax_char + '_min']
-            part_max_p = overall_part_bounds[plane_ax_char + '_max']
+            part_min_p = boun_set_bounds[plane_ax_char + '_min']
+            part_max_p = boun_set_bounds[plane_ax_char + '_max']
             surface_coord = part_max_p if is_plane_pos_side else part_min_p
             
             if n_depth_user is None:
@@ -583,9 +746,7 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
             depth_coord = surface_coord - actual_depth if is_plane_pos_side else surface_coord + actual_depth
 
             valid_depth_partition = False
-            if is_plane_pos_side and depth_coord < surface_coord - tol_calc and depth_coord > part_min_p + tol_calc:
-                valid_depth_partition = True
-            elif not is_plane_pos_side and depth_coord > surface_coord + tol_calc and depth_coord < part_max_p - tol_calc:
+            if depth_coord > overall_part_bounds[plane_ax_char + '_min'] + tol_calc and depth_coord < overall_part_bounds[plane_ax_char + '_max'] - tol_calc:
                 valid_depth_partition = True
 
             if valid_depth_partition:
@@ -703,6 +864,23 @@ def apply_partitions_to_part(part_obj, physical_partition_coords_dict, overall_b
     print("  Part '{}' has {} cells after partitioning.".format(part_obj.name, len(part_obj.cells)))
     if not part_obj.cells and all_datum_ids : raise RuntimeError("Partitioning resulted in zero cells for part '{}'.".format(part_obj.name))
 
+def _add_3d_box_inst(model_obj, assembly, part_name_str, name_suffix, bmin, bmax, tol_geom, instances_to_merge):
+    sub_part_name = _to_native_str((part_name_str[:30] + name_suffix)[:38])
+    if sub_part_name in model_obj.parts:
+        del model_obj.parts[sub_part_name]
+    sub_part = model_obj.Part(name=sub_part_name, dimensionality=THREE_D, type=DEFORMABLE_BODY)
+    sk_name = _to_native_str(sub_part_name + '_sk')
+    s_sub = model_obj.ConstrainedSketch(name=sk_name, sheetSize=max(abs(bmax[0] - bmin[0]), abs(bmax[1] - bmin[1]), 1.0) * 1.5)
+    s_sub.rectangle(point1=(bmin[0], bmin[1]), point2=(bmax[0], bmax[1]))
+    sub_part.BaseSolidExtrude(sketch=s_sub, depth=bmax[2] - bmin[2])
+    if sk_name in model_obj.sketches:
+        del model_obj.sketches[sk_name]
+    inst_sub = assembly.Instance(name=_to_native_str(sub_part_name + '_inst'), part=sub_part, dependent=ON)
+    if abs(bmin[2]) > tol_geom:
+        assembly.translate(instanceList=(inst_sub.name, ), vector=(0.0, 0.0, bmin[2]))
+    instances_to_merge.append(inst_sub)
+
+
 def _create_imported_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom):
     if str(params.get('fe_dimensionality', '3d')).lower() == '2d':
         raise ValueError('Planar CAD import with 2d is only supported by the Gmsh mesher; use mesher=gmsh or a volumetric CAD model.')
@@ -749,15 +927,46 @@ def _create_imported_part(model_obj, part_name_str, overall_bounds_dict, physica
             model_obj.parts.changeKey(fromName=part_obj.name, toName=part_name_str)
             part_obj = model_obj.parts[part_name_str]
     apply_partitions_to_part(part_obj, physical_partition_coords_dict, overall_bounds_dict, tol_geom)
+    _specs = globals().get('round_specs') or []
+    if any(_specs):
+        a = model_obj.rootAssembly
+        base_inst = 'CadBase-1'
+        if base_inst in a.instances: del a.instances[base_inst]
+        inst_base = a.Instance(name=base_inst, part=part_obj, dependent=ON)
+        instances_to_merge = [inst_base]
+        _fb = params.get('full_elem_bridge', True)
+        for _idx, _spec in enumerate(_specs):
+            if _spec is not None:
+                _add_round_tool_instances(model_obj, a, part_name_str, _idx, _spec, bridge_thickness, _fb, instances_to_merge)
+            else:
+                _box, _core = md_boxes[_idx], md_cores[_idx]
+                if _fb:
+                    _add_3d_box_inst(model_obj, a, part_name_str, '_bd{}'.format(_idx), [_box[ax + 'lo'] for ax in 'xyz'], [_box[ax + 'hi'] for ax in 'xyz'], tol_geom, instances_to_merge)
+                _add_3d_box_inst(model_obj, a, part_name_str, '_md{}'.format(_idx), [_core[ax + 'lo'] for ax in 'xyz'], [_core[ax + 'hi'] for ax in 'xyz'], tol_geom, instances_to_merge)
+        merged_name = _to_native_str((part_name_str[:35] + '_cm')[:38])
+        if merged_name in model_obj.parts: del model_obj.parts[merged_name]
+        a.InstanceFromBooleanMerge(name=merged_name, instances=tuple(instances_to_merge), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
+        for inst in instances_to_merge:
+            p_name = inst.part.name
+            if inst.name in a.instances: del a.instances[inst.name]
+            if p_name in model_obj.parts: del model_obj.parts[p_name]
+        if part_name_str in model_obj.parts: del model_obj.parts[part_name_str]
+        model_obj.parts.changeKey(fromName=merged_name, toName=part_name_str)
+        part_obj = model_obj.parts[part_name_str]
+        print("  Merged CAD part with round tool(s): '{}' has {} cells.".format(part_obj.name, len(part_obj.cells)))
     return part_obj
 
-def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom, lammps_box_orig, md_interface_bounds):
+def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physical_partition_coords_dict, tol_geom, lammps_box_orig, md_interface_bounds, boun_bounds=None):
     print("\nCreating Abaqus part '{}'...".format(part_name_str))
+    boun_bounds_ref = boun_bounds or overall_bounds_dict
+    _specs_here = globals().get('round_specs') or []
     
     sectioning = str(params.get('sectioning', 'auto')).lower()
     if sectioning == 'auto':
         sectioning = 'csg' if fe_element_shape == 'tet' else 'datum'
         print("  Sectioning set to 'auto': resolved to '{}' based on element shape '{}'".format(sectioning, fe_element_shape))
+    if any(_specs_here) and not _file_mode and sectioning != 'csg':
+        sectioning = 'csg'
 
     if sectioning == 'csg' and fe_element_shape == 'hex':
         raise ValueError("Abaqus Hex (Sweep) meshing requires 'datum' sectioning. 'CSG' sectioning creates non-sweepable hollow volumes and is only compatible with 'tet' elements.")
@@ -818,8 +1027,13 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                     inst_sub = a.Instance(name=sub_part_name + '_inst', part=sub_part, dependent=ON)
                     instances_to_merge.append(inst_sub)
 
+                _fb = params.get('full_elem_bridge', True)
                 for index, (box, core) in enumerate(zip(md_boxes, md_cores)):
-                    if params.get('full_elem_bridge', True):
+                    _spec = _specs_here[index] if index < len(_specs_here) else None
+                    if _spec is not None:
+                        _add_round_tool_instances(model_obj, a, part_name_str, index, _spec, bridge_thickness, _fb, instances_to_merge)
+                        continue
+                    if _fb:
                         add_2d_box_inst('_bd{}'.format(index), box[ax1_char+'lo'], box[ax1_char+'hi'], box[ax2_char+'lo'], box[ax2_char+'hi'])
                     add_2d_box_inst('_md{}'.format(index), core[ax1_char+'lo'], core[ax1_char+'hi'], core[ax2_char+'lo'], core[ax2_char+'hi'])
 
@@ -827,28 +1041,32 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                 if circular_burrito_radius is None:
                     fracture_domains = params.get('md_fracture_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
                     axes_3d = ['x', 'y', 'z']
+                    _seen_2d = set()
                     for dom_idx, f_domain in enumerate(fracture_domains):
                         f_cut_w = f_domain.get('cut_width')
                         f_cut_s = f_domain.get('cut_shift')
                         if f_cut_w and any(w is not None for w in f_cut_w):
+                            c2d_min1, c2d_max1 = min1, max1
+                            c2d_min2, c2d_max2 = min2, max2
+                            has_cut = False
                             for i_axis in range(3):
                                 if i_axis == dropped_axis or i_axis >= len(f_cut_w) or f_cut_w[i_axis] is None: continue
+                                has_cut = True
                                 ct_val = max(abs(f_cut_w[i_axis]), tol_geom)
                                 cs_val = f_cut_s[i_axis] if (f_cut_s and i_axis < len(f_cut_s) and f_cut_s[i_axis] is not None) else 0.0
                                 ax_char = axes_3d[i_axis]
-                                part_min_ax = overall_bounds_dict[ax_char + '_min']
-                                part_max_ax = overall_bounds_dict[ax_char + '_max']
-                                center_ax = (part_min_ax + part_max_ax) / 2.0
+                                center_ax = (boun_bounds_ref[ax_char + '_min'] + boun_bounds_ref[ax_char + '_max']) / 2.0
                                 cp1 = center_ax + cs_val - ct_val / 2.0
                                 cp2 = center_ax + cs_val + ct_val / 2.0
-                                c2d_min1, c2d_max1 = min1, max1
-                                c2d_min2, c2d_max2 = min2, max2
                                 if i_axis == kept_axes[0]:
-                                    c2d_min1, c2d_max1 = max(cp1, min1), min(cp2, max1)
+                                    c2d_min1, c2d_max1 = max(cp1, c2d_min1), min(cp2, c2d_max1)
                                 else:
-                                    c2d_min2, c2d_max2 = max(cp1, min2), min(cp2, max2)
-                                if c2d_max1 > c2d_min1 + tol_geom and c2d_max2 > c2d_min2 + tol_geom:
-                                    add_2d_box_inst('_cut_{}_{}'.format(ax_char, dom_idx), c2d_min1, c2d_max1, c2d_min2, c2d_max2)
+                                    c2d_min2, c2d_max2 = max(cp1, c2d_min2), min(cp2, c2d_max2)
+                            if has_cut and c2d_max1 > c2d_min1 + tol_geom and c2d_max2 > c2d_min2 + tol_geom:
+                                _k = (round(c2d_min1, 8), round(c2d_max1, 8), round(c2d_min2, 8), round(c2d_max2, 8))
+                                if _k not in _seen_2d:
+                                    _seen_2d.add(_k)
+                                    add_2d_box_inst('_cut_{}'.format(dom_idx), c2d_min1, c2d_max1, c2d_min2, c2d_max2)
 
                         f_nw = f_domain.get('notch_width')
                         if f_nw is not None:
@@ -863,14 +1081,12 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                             is_plane_pos_side = n_plane_param > 0
 
                             if n_normal_idx != dropped_axis and plane_ax_idx != dropped_axis:
-                                part_min_n = overall_bounds_dict[normal_ax_char + '_min']
-                                part_max_n = overall_bounds_dict[normal_ax_char + '_max']
-                                center_n = (part_min_n + part_max_n) / 2.0
+                                center_n = (boun_bounds_ref[normal_ax_char + '_min'] + boun_bounds_ref[normal_ax_char + '_max']) / 2.0
                                 t_p1 = center_n + n_shift_val - n_thick_val / 2.0
                                 t_p2 = center_n + n_shift_val + n_thick_val / 2.0
 
-                                part_min_p = overall_bounds_dict[plane_ax_char + '_min']
-                                part_max_p = overall_bounds_dict[plane_ax_char + '_max']
+                                part_min_p = boun_bounds_ref[plane_ax_char + '_min']
+                                part_max_p = boun_bounds_ref[plane_ax_char + '_max']
                                 surface_coord = part_max_p if is_plane_pos_side else part_min_p
                                 
                                 if n_depth_user is None:
@@ -902,25 +1118,33 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                                             c2d_min2, c2d_max2 = d_lo, d_hi
 
                                 if c2d_max1 > c2d_min1 + tol_geom and c2d_max2 > c2d_min2 + tol_geom:
-                                    add_2d_box_inst('_notch_{}'.format(dom_idx), c2d_min1, c2d_max1, c2d_min2, c2d_max2)
+                                    _k = (round(c2d_min1, 8), round(c2d_max1, 8), round(c2d_min2, 8), round(c2d_max2, 8))
+                                    if _k not in _seen_2d:
+                                        _seen_2d.add(_k)
+                                        add_2d_box_inst('_notch_{}'.format(dom_idx), c2d_min1, c2d_max1, c2d_min2, c2d_max2)
 
                 # Merge
-                merged_part_name = part_name_str + '_merged'
-                if merged_part_name in model_obj.parts: del model_obj.parts[merged_part_name]
-                a.InstanceFromBooleanMerge(name=merged_part_name, instances=tuple(instances_to_merge), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
-                
-                # Clean up instances and parts
-                for inst in instances_to_merge:
-                    p_name = inst.part.name
-                    if inst.name in a.instances: del a.instances[inst.name]
-                    if p_name in model_obj.parts: del model_obj.parts[p_name]
-                
-                # Rename to final CSG name
-                final_csg_name = part_name_str + '_CSG'
-                if final_csg_name in model_obj.parts: del model_obj.parts[final_csg_name]
-                model_obj.parts.changeKey(fromName=merged_part_name, toName=final_csg_name)
-                part_obj = model_obj.parts[final_csg_name]
-                print("  CSG merge completed. Part '{}' has {} faces.".format(part_obj.name, len(part_obj.faces)))
+                if len(instances_to_merge) > 1:
+                    merged_part_name = part_name_str + '_merged'
+                    if merged_part_name in model_obj.parts: del model_obj.parts[merged_part_name]
+                    a.InstanceFromBooleanMerge(name=merged_part_name, instances=tuple(instances_to_merge), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
+                    
+                    # Clean up instances and parts
+                    for inst in instances_to_merge:
+                        p_name = inst.part.name
+                        if inst.name in a.instances: del a.instances[inst.name]
+                        if p_name in model_obj.parts: del model_obj.parts[p_name]
+                    
+                    # Rename to final CSG name
+                    final_csg_name = part_name_str + '_CSG'
+                    if final_csg_name in model_obj.parts: del model_obj.parts[final_csg_name]
+                    model_obj.parts.changeKey(fromName=merged_part_name, toName=final_csg_name)
+                    part_obj = model_obj.parts[final_csg_name]
+                    print("  CSG merge completed. Part '{}' has {} faces.".format(part_obj.name, len(part_obj.faces)))
+                else:
+                    for inst in instances_to_merge:
+                        if inst.name in a.instances: del a.instances[inst.name]
+                    print("  CSG merge skipped: no extra 2D solids to merge.")
 
                 # Apply remaining sketch-based partitions (PAD boundaries, etc.) after CSG merge
                 sketch_part_name = '{}_post_csg_partitions'.format(part_name_str)
@@ -1058,46 +1282,44 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
             instances_to_merge.append(inst_base)
             
             def add_3d_box_inst(name_suffix, bmin, bmax):
-                sub_part_name = part_name_str + name_suffix
-                if sub_part_name in model_obj.parts: del model_obj.parts[sub_part_name]
-                sub_part = model_obj.Part(name=sub_part_name, dimensionality=THREE_D, type=DEFORMABLE_BODY)
-                
-                s_sub = model_obj.ConstrainedSketch(name=sub_part_name+'_sk', sheetSize=max(abs(bmax[0]-bmin[0]), abs(bmax[1]-bmin[1]))*1.5)
-                s_sub.rectangle(point1=(bmin[0], bmin[1]), point2=(bmax[0], bmax[1]))
-                sub_part.BaseSolidExtrude(sketch=s_sub, depth=bmax[2]-bmin[2])
-                
-                inst_sub = a.Instance(name=sub_part_name + '_inst', part=sub_part, dependent=ON)
-                if abs(bmin[2]) > tol_geom:
-                    a.translate(instanceList=(inst_sub.name, ), vector=(0.0, 0.0, bmin[2]))
-                instances_to_merge.append(inst_sub)
+                _add_3d_box_inst(model_obj, a, part_name_str, name_suffix, bmin, bmax, tol_geom, instances_to_merge)
 
+            _fb = params.get('full_elem_bridge', True)
             for index, (box, core) in enumerate(zip(md_boxes, md_cores)):
-                if params.get('full_elem_bridge', True):
+                _spec = _specs_here[index] if index < len(_specs_here) else None
+                if _spec is not None:
+                    _add_round_tool_instances(model_obj, a, part_name_str, index, _spec, bridge_thickness, _fb, instances_to_merge)
+                    continue
+                if _fb:
                     add_3d_box_inst('_bd{}'.format(index), [box[axis+'lo'] for axis in 'xyz'], [box[axis+'hi'] for axis in 'xyz'])
                 add_3d_box_inst('_md{}'.format(index), [core[axis+'lo'] for axis in 'xyz'], [core[axis+'hi'] for axis in 'xyz'])
             
             # CUT and NOTCH (only if rectangular)
             if circular_burrito_radius is None:
                 fracture_domains = params.get('md_fracture_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
+                _seen_3d = set()
                 for dom_idx, f_domain in enumerate(fracture_domains):
                     f_cut_w = f_domain.get('cut_width')
                     f_cut_s = f_domain.get('cut_shift')
                     if f_cut_w and any(w is not None for w in f_cut_w):
+                        cmin = [overall_bounds_dict['x_min'], overall_bounds_dict['y_min'], overall_bounds_dict['z_min']]
+                        cmax = [overall_bounds_dict['x_max'], overall_bounds_dict['y_max'], overall_bounds_dict['z_max']]
+                        has_cut = False
                         for i_axis, axis_char in enumerate(['x', 'y', 'z']):
                             if i_axis >= len(f_cut_w) or f_cut_w[i_axis] is None: continue
+                            has_cut = True
                             ct_val = max(abs(f_cut_w[i_axis]), tol_geom)
                             cs_val = f_cut_s[i_axis] if (f_cut_s and i_axis < len(f_cut_s) and f_cut_s[i_axis] is not None) else 0.0
-                            part_min = overall_bounds_dict[axis_char + '_min']
-                            part_max = overall_bounds_dict[axis_char + '_max']
-                            center = (part_min + part_max) / 2.0
+                            center = (boun_bounds_ref[axis_char + '_min'] + boun_bounds_ref[axis_char + '_max']) / 2.0
                             p1 = center + cs_val - ct_val / 2.0
                             p2 = center + cs_val + ct_val / 2.0
-                            cmin = [overall_bounds_dict['x_min'], overall_bounds_dict['y_min'], overall_bounds_dict['z_min']]
-                            cmax = [overall_bounds_dict['x_max'], overall_bounds_dict['y_max'], overall_bounds_dict['z_max']]
-                            cmin[i_axis] = max(p1, part_min)
-                            cmax[i_axis] = min(p2, part_max)
-                            if cmax[i_axis] > cmin[i_axis] + tol_geom:
-                                add_3d_box_inst('_cut_{}_{}'.format(axis_char, dom_idx), cmin, cmax)
+                            cmin[i_axis] = max(p1, cmin[i_axis])
+                            cmax[i_axis] = min(p2, cmax[i_axis])
+                        if has_cut and all([cmax[k] > cmin[k] + tol_geom for k in range(3)]):
+                            _k = tuple([round(v, 8) for v in cmin + cmax])
+                            if _k not in _seen_3d:
+                                _seen_3d.add(_k)
+                                add_3d_box_inst('_cut_{}'.format(dom_idx), cmin, cmax)
                     
                     f_nw = f_domain.get('notch_width')
                     if f_nw is not None:
@@ -1111,14 +1333,12 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                         plane_ax_char = ['x', 'y', 'z'][plane_ax_idx]
                         is_plane_pos_side = n_plane_param > 0
                         
-                        part_min_n = overall_bounds_dict[normal_ax_char + '_min']
-                        part_max_n = overall_bounds_dict[normal_ax_char + '_max']
-                        center_n = (part_min_n + part_max_n) / 2.0
+                        center_n = (boun_bounds_ref[normal_ax_char + '_min'] + boun_bounds_ref[normal_ax_char + '_max']) / 2.0
                         t_p1 = center_n + n_shift_val - n_thick_val / 2.0
                         t_p2 = center_n + n_shift_val + n_thick_val / 2.0
                         
-                        part_min_p = overall_bounds_dict[plane_ax_char + '_min']
-                        part_max_p = overall_bounds_dict[plane_ax_char + '_max']
+                        part_min_p = boun_bounds_ref[plane_ax_char + '_min']
+                        part_max_p = boun_bounds_ref[plane_ax_char + '_max']
                         surface_coord = part_max_p if is_plane_pos_side else part_min_p
                         
                         if n_depth_user is None:
@@ -1134,35 +1354,41 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
                         
                         cmin = [overall_bounds_dict['x_min'], overall_bounds_dict['y_min'], overall_bounds_dict['z_min']]
                         cmax = [overall_bounds_dict['x_max'], overall_bounds_dict['y_max'], overall_bounds_dict['z_max']]
-                        cmin[n_normal_idx] = max(t_p1, part_min_n)
-                        cmax[n_normal_idx] = min(t_p2, part_max_n)
+                        cmin[n_normal_idx] = max(t_p1, cmin[n_normal_idx])
+                        cmax[n_normal_idx] = min(t_p2, cmax[n_normal_idx])
                         if is_plane_pos_side:
-                            cmin[plane_ax_idx] = max(depth_coord, part_min_p)
-                            cmax[plane_ax_idx] = part_max_p
+                            cmin[plane_ax_idx] = max(depth_coord, cmin[plane_ax_idx])
                         else:
-                            cmin[plane_ax_idx] = part_min_p
-                            cmax[plane_ax_idx] = min(depth_coord, part_max_p)
+                            cmax[plane_ax_idx] = min(depth_coord, cmax[plane_ax_idx])
                             
                         if cmax[n_normal_idx] > cmin[n_normal_idx] + tol_geom and cmax[plane_ax_idx] > cmin[plane_ax_idx] + tol_geom:
-                            add_3d_box_inst('_notch_{}'.format(dom_idx), cmin, cmax)
+                            _k = tuple([round(v, 8) for v in cmin + cmax])
+                            if _k not in _seen_3d:
+                                _seen_3d.add(_k)
+                                add_3d_box_inst('_notch_{}'.format(dom_idx), cmin, cmax)
 
             # Merge
-            merged_part_name = part_name_str + '_merged'
-            if merged_part_name in model_obj.parts: del model_obj.parts[merged_part_name]
-            a.InstanceFromBooleanMerge(name=merged_part_name, instances=tuple(instances_to_merge), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
-            
-            # Clean up instances and parts
-            for inst in instances_to_merge:
-                p_name = inst.part.name
-                if inst.name in a.instances: del a.instances[inst.name]
-                if p_name in model_obj.parts: del model_obj.parts[p_name]
+            if len(instances_to_merge) > 1:
+                merged_part_name = part_name_str + '_merged'
+                if merged_part_name in model_obj.parts: del model_obj.parts[merged_part_name]
+                a.InstanceFromBooleanMerge(name=merged_part_name, instances=tuple(instances_to_merge), keepIntersections=True, originalInstances=SUPPRESS, domain=GEOMETRY)
+                
+                # Clean up instances and parts
+                for inst in instances_to_merge:
+                    p_name = inst.part.name
+                    if inst.name in a.instances: del a.instances[inst.name]
+                    if p_name in model_obj.parts: del model_obj.parts[p_name]
 
-            # Rename to final CSG name
-            final_csg_name = part_name_str + '_CSG'
-            if final_csg_name in model_obj.parts: del model_obj.parts[final_csg_name]
-            model_obj.parts.changeKey(fromName=merged_part_name, toName=final_csg_name)
-            part_obj = model_obj.parts[final_csg_name]
-            print("  CSG merge completed. Part '{}' has {} cells.".format(part_obj.name, len(part_obj.cells)))
+                # Rename to final CSG name
+                final_csg_name = part_name_str + '_CSG'
+                if final_csg_name in model_obj.parts: del model_obj.parts[final_csg_name]
+                model_obj.parts.changeKey(fromName=merged_part_name, toName=final_csg_name)
+                part_obj = model_obj.parts[final_csg_name]
+                print("  CSG merge completed. Part '{}' has {} cells.".format(part_obj.name, len(part_obj.cells)))
+            else:
+                for inst in instances_to_merge:
+                    if inst.name in a.instances: del a.instances[inst.name]
+                print("  CSG merge skipped: no extra 3D solids to merge.")
             
         apply_partitions_to_part(part_obj, physical_partition_coords_dict, overall_bounds_dict, tol_geom)
     else:
@@ -1178,26 +1404,27 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
 
 # --- HELPER FUNCTIONS FOR CELL CLASSIFICATION (CUT/NOTCH) ---
 def is_centroid_in_cut_region(cx, cy, cz, overall_bounds, cut_thick_list, cut_shift_list, tol_c):
+    _is2d = str(globals().get('fe_dimensionality', '3d')).lower() == '2d'
+    _drop = globals().get('dropped_axis')
     is_within_all_defined_cuts = True
     at_least_one_cut_dim_defined = False
     for i_ax, ax_char in enumerate(['x', 'y', 'z']):
-        if cut_thick_list[i_ax] is not None:
-            at_least_one_cut_dim_defined = True
-            thk = abs(cut_thick_list[i_ax])
-            if thk < tol_c: thk = tol_c
-            shf = cut_shift_list[i_ax] if cut_shift_list[i_ax] is not None else 0.0
-            c_coord_val = [cx, cy, cz][i_ax]
-
-            center_ax = (overall_bounds[ax_char + '_min'] + overall_bounds[ax_char + '_max']) / 2.0
-            p1_cut = center_ax + shf - thk / 2.0
-            p2_cut = center_ax + shf + thk / 2.0
-
-            if not (p1_cut - tol_c <= c_coord_val <= p2_cut + tol_c):
-                is_within_all_defined_cuts = False
-                break
+        if cut_thick_list[i_ax] is None or (_is2d and i_ax == _drop):
+            continue
+        at_least_one_cut_dim_defined = True
+        thk = abs(cut_thick_list[i_ax])
+        if thk < tol_c: thk = tol_c
+        shf = cut_shift_list[i_ax] if (cut_shift_list and i_ax < len(cut_shift_list) and cut_shift_list[i_ax] is not None) else 0.0
+        c_coord_val = [cx, cy, cz][i_ax]
+        center_ax = (overall_bounds[ax_char + '_min'] + overall_bounds[ax_char + '_max']) / 2.0
+        p1_cut = center_ax + shf - thk / 2.0
+        p2_cut = center_ax + shf + thk / 2.0
+        if not (p1_cut - tol_c <= c_coord_val <= p2_cut + tol_c):
+            is_within_all_defined_cuts = False
+            break
     return at_least_one_cut_dim_defined and is_within_all_defined_cuts
 
-def is_centroid_in_notch_region(cx, cy, cz, overall_bounds, lammps_bounds, n_thick_val, n_normal_idx, n_plane_param, n_shift_val, n_depth_user_val, tol_c):
+def is_centroid_in_notch_region(cx, cy, cz, overall_bounds, lammps_bounds, n_thick_val, n_normal_idx, n_plane_param, n_shift_val, n_depth_user_val, tol_c, boun_bounds=None):
     if n_thick_val is None: return False
 
     eff_n_thick = abs(n_thick_val)
@@ -1216,14 +1443,15 @@ def is_centroid_in_notch_region(cx, cy, cz, overall_bounds, lammps_bounds, n_thi
 
     if normal_ax_char == plane_ax_char: return False
 
-    part_min_n, part_max_n = overall_bounds[normal_ax_char+'_min'], overall_bounds[normal_ax_char+'_max']
+    ref_b = boun_bounds or overall_bounds
+    part_min_n, part_max_n = ref_b[normal_ax_char+'_min'], ref_b[normal_ax_char+'_max']
     center_n = (part_min_n + part_max_n) / 2.0
     t_p1 = center_n + eff_n_shift - eff_n_thick / 2.0
     t_p2 = center_n + eff_n_shift + eff_n_thick / 2.0
     if not (t_p1 - tol_c <= c_normal <= t_p2 + tol_c):
         return False
 
-    part_min_p, part_max_p = overall_bounds[plane_ax_char+'_min'], overall_bounds[plane_ax_char+'_max']
+    part_min_p, part_max_p = ref_b[plane_ax_char+'_min'], ref_b[plane_ax_char+'_max']
     surface_coord = part_max_p if is_plane_pos_side else part_min_p
 
     if n_depth_user_val is None:
@@ -1237,9 +1465,9 @@ def is_centroid_in_notch_region(cx, cy, cz, overall_bounds, lammps_bounds, n_thi
     depth_limit_coord = surface_coord - actual_depth if is_plane_pos_side else surface_coord + actual_depth
 
     if is_plane_pos_side:
-        if not (depth_limit_coord - tol_c <= c_plane <= surface_coord + tol_c): return False
+        if not (depth_limit_coord - tol_c <= c_plane <= overall_bounds[plane_ax_char + '_max'] + tol_c): return False
     else:
-        if not (surface_coord - tol_c <= c_plane <= depth_limit_coord + tol_c): return False
+        if not (overall_bounds[plane_ax_char + '_min'] - tol_c <= c_plane <= depth_limit_coord + tol_c): return False
 
     return True
 
@@ -1255,9 +1483,6 @@ def _numbered_set_names(part_obj, base):
 
 def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coords_dict, tol_set, bridge_cellset_flag, lammps_original_box_bounds_for_sets, overall_part_bounds_for_empty_check,in_cut_width, in_cut_shift, in_notch_width, in_notch_normal, in_notch_plane, in_notch_shift, in_notch_depth, padding_flag, boun_set_bounds):
     print("\nCreating Part Cell Sets (EMPTY, MD, FE, PAD if applicable) for '{}'...".format(part_obj.name))
-    md_xlo, md_xhi = md_iface_bounds['xlo'], md_iface_bounds['xhi']
-    md_ylo, md_yhi = md_iface_bounds['ylo'], md_iface_bounds['yhi']
-    md_zlo, md_zhi = md_iface_bounds['zlo'], md_iface_bounds['zhi']
 
     empty_items, fe_items, pad_items = [], [], []
     md_by_dom = {}
@@ -1279,76 +1504,81 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
         pbc_axis = axes[pbc_direction - 1]
         user_min_map[pbc_axis], user_max_map[pbc_axis] = None, None
 
-    # --- ROBUST CLASSIFICATION LOOP ---
-    for item_to_classify in items_to_classify:
-        point_inside = item_to_classify.pointOn[0]
-        if _file_mode:  # imported solids are fat cells; pointOn sits on the surface, so use the vertex centroid
-            try:
-                _vpts = [part_obj.vertices[_vi].pointOn[0] for _vi in item_to_classify.getVertices()]
-                if _vpts:
-                    _cx = _cy = _cz = 0.0
-                    for _vp in _vpts:
-                        _cx += _vp[0]
-                        _cy += _vp[1]
-                        _cz += _vp[2]
-                    point_inside = (_cx / len(_vpts), _cy / len(_vpts), _cz / len(_vpts))
-            except Exception:
-                pass
-        
-        if is_2d:
-            ax_chars = ['x', 'y', 'z']
-            dropped_center = (lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'lo'] + lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'hi']) / 2.0
-            coords_3d = map_2d_to_3d((point_inside[0], point_inside[1]), dropped_axis_val=dropped_center)
-            cx, cy, cz = coords_3d
-        else:
-            cx, cy, cz = point_inside[0], point_inside[1], point_inside[2]
+    dropped_center = 0.0
+    if is_2d:
+        ax_chars = ['x', 'y', 'z']
+        dropped_center = (lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'lo'] + lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'hi']) / 2.0
 
-        # 1. Check for EMPTY cells (cuts/notches) first.
-        is_empty = False
-        fracture_domains = params.get('md_fracture_domains') or ([params] if (is_cut_globally_active or is_notch_globally_active) else [])
+    fracture_domains = params.get('md_fracture_domains') or ([params] if (is_cut_globally_active or is_notch_globally_active) else [])
+    def _pt_in_any_void(px, py, pz):
         for dom_idx, f_domain in enumerate(fracture_domains):
             f_cut_w = f_domain.get('cut_width')
             if f_cut_w and any(w is not None for w in f_cut_w):
-                if is_centroid_in_cut_region(cx, cy, cz, overall_part_bounds_for_empty_check, f_cut_w, f_domain.get('cut_shift'), tol_set):
-                    is_empty = True
-                    break
+                if is_centroid_in_cut_region(px, py, pz, boun_set_bounds, f_cut_w, f_domain.get('cut_shift'), tol_set):
+                    return True
             f_nw = f_domain.get('notch_width')
             if f_nw is not None:
                 ref_box = md_boxes[dom_idx] if ('md_boxes' in globals() and dom_idx < len(md_boxes)) else lammps_original_box_bounds_for_sets
-                if is_centroid_in_notch_region(cx, cy, cz, overall_part_bounds_for_empty_check, ref_box, f_nw, f_domain['notch_normal']-1, f_domain['notch_plane'], f_domain.get('notch_shift'), f_domain.get('notch_depth'), tol_set):
-                    is_empty = True
-                    break
-        if is_empty:
+                if is_centroid_in_notch_region(px, py, pz, overall_part_bounds_for_empty_check, ref_box, f_nw, f_domain['notch_normal']-1, f_domain['notch_plane'], f_domain.get('notch_shift'), f_domain.get('notch_depth'), tol_set, boun_set_bounds):
+                    return True
+        return False
+
+    md_cores_here = globals().get('md_cores', [])
+    _specs_here = globals().get('round_specs') or []
+
+    # Classify every cell/face using all boundary + interior sample points
+    for item_to_classify in items_to_classify:
+        pts_3d, pts_part = _item_sample_points(part_obj, item_to_classify, is_2d, dropped_center)
+        if not pts_3d:
+            continue
+
+        # 1. Check for EMPTY cells (cuts/notches) first.
+        if fracture_domains and all([_pt_in_any_void(p[0], p[1], p[2]) for p in pts_3d]):
             empty_items.append(item_to_classify)
             continue
 
         # 2. Check for MD cells; numbering follows the domain (input-file) order.
-        coords = [cx, cy, cz]
-        md_cores_here = globals().get('md_cores', [])
-        md_hit = next((i for i, box in enumerate(md_cores_here) if all(box[axis+'lo'] - tol_set <= coords[i] <= box[axis+'hi'] + tol_set for i, axis in enumerate('xyz') if not is_2d or i != dropped_axis)), None)
+        md_hit = None
+        for _di in range(len(md_cores_here)):
+            _spec = _specs_here[_di] if _di < len(_specs_here) else None
+            if _spec is not None:
+                if _round_pts_inside(pts_part, pts_3d, _spec, _spec['radius'] - bridge_thickness, tol_set):
+                    md_hit = _di
+                    break
+            else:
+                _in_core = True
+                for _p in pts_3d:
+                    for i, axis in enumerate('xyz'):
+                        if is_2d and i == dropped_axis:
+                            continue
+                        if not (md_cores_here[_di][axis+'lo'] - tol_set <= _p[i] <= md_cores_here[_di][axis+'hi'] + tol_set):
+                            _in_core = False
+                            break
+                    if not _in_core:
+                        break
+                if _in_core:
+                    md_hit = _di
+                    break
         if md_hit is not None:
             md_by_dom.setdefault(md_hit, []).append(item_to_classify)
             continue
 
-        # 3. Classify remaining cells as PAD or FE. The bridge region is initially part of FE.
+        # 3. Classify remaining cells as PAD or FE
         is_pad = False
         if padding_flag:
-            l_orig_xlo, l_orig_xhi = lammps_original_box_bounds_for_sets['xlo'], lammps_original_box_bounds_for_sets['xhi']
-            l_orig_ylo, l_orig_yhi = lammps_original_box_bounds_for_sets['ylo'], lammps_original_box_bounds_for_sets['yhi']
-            l_orig_zlo, l_orig_zhi = lammps_original_box_bounds_for_sets['zlo'], lammps_original_box_bounds_for_sets['zhi']
+            _vmin = [min([p[k] for p in pts_3d]) for k in range(3)]
+            _vmax = [max([p[k] for p in pts_3d]) for k in range(3)]
             if circular_burrito_radius is not None:
-                coords = [cx, cy, cz]
-                l_mins = [l_orig_xlo, l_orig_ylo, l_orig_zlo]
-                l_maxs = [l_orig_xhi, l_orig_yhi, l_orig_zhi]
+                l_mins = [lammps_original_box_bounds_for_sets['xlo'], lammps_original_box_bounds_for_sets['ylo'], lammps_original_box_bounds_for_sets['zlo']]
+                l_maxs = [lammps_original_box_bounds_for_sets['xhi'], lammps_original_box_bounds_for_sets['yhi'], lammps_original_box_bounds_for_sets['zhi']]
                 pbc_idx = pbc_direction - 1
-                if (coords[pbc_idx] < l_mins[pbc_idx] - tol_set or coords[pbc_idx] > l_maxs[pbc_idx] + tol_set):
+                if _vmax[pbc_idx] <= l_mins[pbc_idx] + tol_set or _vmin[pbc_idx] >= l_maxs[pbc_idx] - tol_set:
                     is_pad = True
             else:
-                coords = [cx, cy, cz]
                 for ax_idx, ax_char in enumerate(['x', 'y', 'z']):
                     if is_2d and ax_idx == dropped_axis: continue
-                    if user_min_map[ax_char] is None and coords[ax_idx] < boun_set_bounds[ax_char+'_min'] - tol_set: is_pad = True; break
-                    if user_max_map[ax_char] is None and coords[ax_idx] > boun_set_bounds[ax_char+'_max'] + tol_set: is_pad = True; break
+                    if user_min_map[ax_char] is None and _vmax[ax_idx] <= boun_set_bounds[ax_char+'_min'] + tol_set: is_pad = True; break
+                    if user_max_map[ax_char] is None and _vmin[ax_idx] >= boun_set_bounds[ax_char+'_max'] - tol_set: is_pad = True; break
         
         if is_pad:
             pad_items.append(item_to_classify)
@@ -1378,31 +1608,45 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
     _create_set(pad_items, 'PAD')
 
 def create_bd_geometry_set(part_obj, lammps_original_box_bounds, tol_set):
-    """Creates a BD cell/face geometry set by finding all cells (or faces in 2D) fully inside the LAMMPS box."""
+    """Creates a BD cell/face geometry set by finding all cells (or faces in 2D) fully inside the LAMMPS box or round MD domain."""
     print("\nCreating 'BD' set based on 'fully covered' items...")
     is_2d = fe_dimensionality == '2d'
     if 'FE' not in part_obj.sets or (not is_2d and not part_obj.sets['FE'].cells) or (is_2d and not part_obj.sets['FE'].faces):
         print("  'FE' set has no items. Cannot create 'BD' set.")
         return
     
-    l_xlo, l_xhi = lammps_original_box_bounds['xlo'], lammps_original_box_bounds['xhi']
-    l_ylo, l_yhi = lammps_original_box_bounds['ylo'], lammps_original_box_bounds['yhi']
-    l_zlo, l_zhi = lammps_original_box_bounds['zlo'], lammps_original_box_bounds['zhi']
-    
+    dropped_center = 0.0
+    if is_2d:
+        dropped_center = (lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'lo'] + lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'hi']) / 2.0
+
     bd_by_dom = {}
     fe_items = []
-    
     all_fe_items = part_obj.sets['FE'].faces if is_2d else part_obj.sets['FE'].cells
-    
+    _specs_here = globals().get('round_specs') or []
+
     for item in all_fe_items:
-        p = item.pointOn[0]
-        nx, ny, nz = p[0], p[1], p[2]
-        if is_2d:
-            dropped_center = (lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'lo'] + lammps_original_box_bounds[['x', 'y', 'z'][dropped_axis]+'hi']) / 2.0
-            nx, ny, nz = map_2d_to_3d((nx, ny), dropped_axis_val=dropped_center)
-            
-        coords = [nx, ny, nz]
-        hit = next((i for i, box in enumerate(md_boxes) if all(box[axis+'lo'] - tol_set <= coords[i] <= box[axis+'hi'] + tol_set for i, axis in enumerate('xyz') if not is_2d or i != dropped_axis)), None)
+        pts_3d, pts_part = _item_sample_points(part_obj, item, is_2d, dropped_center)
+        hit = None
+        for _di, _box in enumerate(md_boxes):
+            _spec = _specs_here[_di] if _di < len(_specs_here) else None
+            if _spec is not None:
+                if _round_pts_inside(pts_part, pts_3d, _spec, _spec['radius'], tol_set):
+                    hit = _di
+                    break
+            else:
+                _in_box = bool(pts_3d)
+                for _p in pts_3d:
+                    for i, axis in enumerate('xyz'):
+                        if is_2d and i == dropped_axis:
+                            continue
+                        if not (_box[axis+'lo'] - tol_set <= _p[i] <= _box[axis+'hi'] + tol_set):
+                            _in_box = False
+                            break
+                    if not _in_box:
+                        break
+                if _in_box:
+                    hit = _di
+                    break
         if hit is not None:
             bd_by_dom.setdefault(hit, []).append(item)
         else:
@@ -1422,7 +1666,6 @@ def create_bd_geometry_set(part_obj, lammps_original_box_bounds, tol_set):
     if 'FE' in part_obj.sets:
         del part_obj.sets['FE']
 
-        
     if fe_items:
         if is_2d: part_obj.Set(faces=part_module.FaceArray(faces=fe_items), name='FE')
         else: part_obj.Set(cells=part_module.CellArray(cells=fe_items), name='FE')
@@ -1431,19 +1674,23 @@ def create_bd_geometry_set(part_obj, lammps_original_box_bounds, tol_set):
         print("  No remaining items for the 'FE' set.")
 
 
-def split_bridge_sets_from_mesh(part_obj, tol_bd):
-    # Derive MD(core)/BD(ring)/FE(outer) sets from mesh centroids for fat CSG cells without BD
+def split_bridge_sets_from_mesh(part_obj, tol_bd, lammps_orig_box=None):
+    # Derive MD(core)/BD(ring)/FE(outer) sets from mesh centroids for fat CSG cells or full_elem_bridge=False
     print("\nDeriving core/bridge element sets from the mesh...")
     if not params.get('bridge_cellset', True):
         print("  bridge_cellset is off; BD stays merged into FE.")
         return
     _boxes = list(globals().get('md_boxes', []))
     _cores = list(globals().get('md_cores', []))
+    _specs = list(globals().get('round_specs') or [])
     if not _boxes:
         print("  No MD domain boxes known; skipping.")
         return
     _is2d = fe_dimensionality == '2d'
     _axes = [i for i in range(3) if not _is2d or i != dropped_axis]
+    _dc = 0.0
+    if _is2d and lammps_orig_box:
+        _dc = (lammps_orig_box[['x', 'y', 'z'][dropped_axis] + 'lo'] + lammps_orig_box[['x', 'y', 'z'][dropped_axis] + 'hi']) / 2.0
     def _set_labels(_bs):
         _out = set()
         for _kind in ('elements', 'cells', 'faces'):
@@ -1462,10 +1709,19 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
                     except Exception:
                         pass
         return _out
-    def _inside(_pt, _b):
+    def _inside_dom(_pt_part, _di, use_core=False):
+        _pt3 = map_2d_to_3d((_pt_part[0], _pt_part[1]), dropped_axis_val=_dc) if _is2d else _pt_part
+        _sp = _specs[_di] if _di < len(_specs) else None
+        if _sp is not None:
+            _lim = (_sp['radius'] - bridge_thickness) if use_core else _sp['radius']
+            _axb = _sp.get('axial_bounds')
+            if _axb is not None and not (_axb[0] - tol_bd <= _pt3[_sp['axis']] <= _axb[1] + tol_bd):
+                return False
+            return _round_dist_part(_pt_part, _sp) <= _lim + tol_bd
+        _b = _cores[_di] if (use_core and _di < len(_cores)) else _boxes[_di]
         for _k in _axes:
             _ax = 'xyz'[_k]
-            if not (_b[_ax + 'lo'] - tol_bd <= _pt[_k] <= _b[_ax + 'hi'] + tol_bd):
+            if not (_b[_ax + 'lo'] - tol_bd <= _pt3[_k] <= _b[_ax + 'hi'] + tol_bd):
                 return False
         return True
     def _elb_centroid(_e):
@@ -1483,7 +1739,7 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
         except Exception:
             return None
     _freed = set()
-    def _bd_is_broken(_set_name, _box):
+    def _bd_is_broken(_set_name, _di):
         _lbs = _set_labels(part_obj.sets[_set_name])
         if not _lbs:
             return True
@@ -1494,16 +1750,9 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
             if _c is None:
                 continue
             _n += 1
-            _pt = (_c[0], _c[1], _c[2])
-            if _inside(_pt, _box):
+            if _inside_dom(_c, _di, use_core=False):
                 _n_in += 1
-            _deep = True
-            for _k in _axes:
-                _ax = 'xyz'[_k]
-                if not (_box[_ax + 'lo'] + bridge_thickness < _c[_k] < _box[_ax + 'hi'] - bridge_thickness):
-                    _deep = False
-                    break
-            if _deep:
+            if _inside_dom(_c, _di, use_core=True):
                 return True
         if not _n:
             return True
@@ -1530,7 +1779,7 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
             if _i not in _md_missing:
                 _s = part_obj.sets[_nm]
                 if _s.elements or _s.cells or _s.faces:
-                    if _check_bd and _bd_is_broken(_nm, _box):
+                    if _check_bd and _bd_is_broken(_nm, _i):
                         _freed |= _set_labels(_s)
                         del part_obj.sets[_nm]
                     else:
@@ -1540,7 +1789,7 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
             else:
                 _freed |= _set_labels(part_obj.sets[_nm])
                 del part_obj.sets[_nm]
-        _todo.append((_i, _nm, _box))
+        _todo.append((_i, _nm))
     _md_todo = []
     for _i, _box in enumerate(_boxes):
         if _i not in _md_missing:
@@ -1548,7 +1797,7 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
         _mn = _domain_set_name('MD', _i)
         if _mn in part_obj.sets:
             del part_obj.sets[_mn]
-        _md_todo.append((_i, _mn, _cores[_i] if _i < len(_cores) else _box))
+        _md_todo.append((_i, _mn))
     if not _todo and not _md_todo:
         print("  All BD and MD sets already present.")
         return
@@ -1559,62 +1808,40 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
         if _mn not in part_obj.sets:
             continue
         for _e in part_obj.sets[_mn].elements:
-            try:
-                _nds = _e.getNodes()
-                if not _nds:
-                    continue
-                _sx = _sy = _sz = 0.0
-                for _nd in _nds:
-                    _co = _nd.coordinates
-                    _sx += _co[0]
-                    _sy += _co[1]
-                    _sz += _co[2]
-                _n = len(_nds)
-                _cent[_e.label] = ((_sx / _n), (_sy / _n), (_sz / _n), _mn)
+            _c = _elb_centroid(_e)
+            if _c is not None:
+                _cent[_e.label] = (_c[0], _c[1], _c[2], _mn)
                 _md_labels[_mn].add(_e.label)
                 _md_init[_mn] = _md_init.get(_mn, 0) + 1
-            except Exception:
-                continue
     if 'FE' in part_obj.sets:
         for _e in part_obj.sets['FE'].elements:
-            try:
-                _nds = _e.getNodes()
-                if not _nds:
-                    continue
-                _sx = _sy = _sz = 0.0
-                for _nd in _nds:
-                    _co = _nd.coordinates
-                    _sx += _co[0]
-                    _sy += _co[1]
-                    _sz += _co[2]
-                _n = len(_nds)
-                _cent[_e.label] = ((_sx / _n), (_sy / _n), (_sz / _n), 'FE')
+            _c = _elb_centroid(_e)
+            if _c is not None:
+                _cent[_e.label] = (_c[0], _c[1], _c[2], 'FE')
                 _fe_labels.add(_e.label)
-            except Exception:
-                continue
     if _freed:
-        try:
-            _all = dict((_e.label, _e) for _e in part_obj.elements)
-        except Exception:
-            _all = {}
+        if not _all:
+            try:
+                _all = dict((_e.label, _e) for _e in part_obj.elements)
+            except Exception:
+                _all = {}
         for _lb in sorted(_freed):
             if _lb in _cent:
                 continue
             _c = _elb_centroid(_all.get(_lb)) if _lb in _all else None
-            if _c is None:
-                continue
-            _cent[_lb] = (_c[0], _c[1], _c[2], 'FE')
-            _fe_labels.add(_lb)
+            if _c is not None:
+                _cent[_lb] = (_c[0], _c[1], _c[2], 'FE')
+                _fe_labels.add(_lb)
     if not _cent:
         print("  Could not read element centroids; skipping.")
         return
-    _bd_pick = dict((_nm, []) for (_i, _nm, _box) in _todo)
+    _bd_pick = dict((_nm, []) for (_i, _nm) in _todo)
     for _lb, (_cx, _cy, _cz, _src) in _cent.items():
         _pt = (_cx, _cy, _cz)
-        if any(_inside(_pt, _c) for _c in _cores):
+        if any([_inside_dom(_pt, _di, use_core=True) for _di in range(len(_boxes))]):
             continue
-        for (_i, _nm, _box) in _todo:
-            if _inside(_pt, _box):
+        for (_i, _nm) in _todo:
+            if _inside_dom(_pt, _i, use_core=False):
                 _bd_pick[_nm].append(_lb)
                 break
     _made = False
@@ -1622,10 +1849,10 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
     for _sn in list(part_obj.sets.keys()):
         if _sn == 'BD' or (_sn.startswith('BD') and _sn[2:].isdigit()):
             _claimed |= _set_labels(part_obj.sets[_sn])
-    for (_i, _mn, _cb) in _md_todo:
-        _pick = sorted(_lb for _lb, (_cx, _cy, _cz, _src) in _cent.items() if _src == 'FE' and _lb not in _claimed and _inside((_cx, _cy, _cz), _cb))
+    for (_i, _mn) in _md_todo:
+        _pick = sorted(_lb for _lb, (_cx, _cy, _cz, _src) in _cent.items() if _src == 'FE' and _lb not in _claimed and _inside_dom((_cx, _cy, _cz), _i, use_core=True))
         if not _pick:
-            print("  No core elements inside domain box; skipping MD set '{}'.".format(_mn))
+            print("  No core elements inside domain; skipping MD set '{}'.".format(_mn))
             continue
         part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(_pick)), name=_mn)
         print("  Created element set '{}' ({} elements).".format(_mn, len(_pick)))
@@ -1635,9 +1862,9 @@ def split_bridge_sets_from_mesh(part_obj, tol_bd):
         _md_labels[_mn] = set(_pick)
         _md_init[_mn] = len(_pick)
         _made = True
-    for (_i, _nm, _box) in _todo:
+    for (_i, _nm) in _todo:
         if not _bd_pick[_nm]:
-            print("  No bridge elements inside domain box; skipping BD set '{}'.".format(_nm))
+            print("  No bridge elements inside domain; skipping BD set '{}'.".format(_nm))
             continue
         part_obj.Set(elements=part_obj.elements.sequenceFromLabels(labels=tuple(_bd_pick[_nm])), name=_nm)
         print("  Created element set '{}' ({} elements).".format(_nm, len(_bd_pick[_nm])))
@@ -2446,26 +2673,57 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
                 x2, y2, z2 = map_2d_to_3d((x2, y2), dropped_axis_val=dropped_center)
                 
             if fe_element_shape == 'tet':
-                # --- UNSTRUCTURED 3D BOUNDING BOX CLASSIFICATION (TET) ---
-                c_min_x, c_max_x = min(x1, x2), max(x1, x2)
-                c_min_y, c_max_y = min(y1, y2), max(y1, y2)
-                c_min_z, c_max_z = min(z1, z2), max(z1, z2)
-                
-                edge_min = [c_min_x, c_min_y, c_min_z]
-                edge_max = [c_max_x, c_max_y, c_max_z]
+                # --- UNSTRUCTURED BOUNDING / SAMPLE-POINT CLASSIFICATION (TET/TRI) ---
+                try:
+                    mid_coords = edge.pointOn[0]
+                except Exception:
+                    mid_coords = v1_coords
+                pts_part = [tuple(v1_coords), tuple(v2_coords), tuple(mid_coords)]
+                if is_2d:
+                    pts_3d = [tuple(map_2d_to_3d((p[0], p[1]), dropped_axis_val=dropped_center)) for p in pts_part]
+                else:
+                    pts_3d = [(p[0], p[1], p[2]) for p in pts_part]
                 active_axes = [i for i in range(3) if not is_2d or i != dropped_axis]
-                is_fully_inside = any(all(edge_min[i] >= box[axis+'lo'] - tol_geom and edge_max[i] <= box[axis+'hi'] + tol_geom for i, axis in enumerate('xyz') if i in active_axes) for box in md_boxes)
-                is_fully_outside = all(any(edge_max[i] < box[axis+'lo'] - tol_geom or edge_min[i] > box[axis+'hi'] + tol_geom for i, axis in enumerate('xyz') if i in active_axes) for box in md_boxes)
-                
-                if is_fully_inside:
+                _specs_all = globals().get('round_specs') or []
+
+                def _edge_in_dom(_di):
+                    _sp = _specs_all[_di] if _di < len(_specs_all) else None
+                    if _sp is not None:
+                        return _round_pts_inside(pts_part, pts_3d, _sp, _sp['radius'], tol_geom)
+                    _bx = md_boxes[_di]
+                    for _p in pts_3d:
+                        for i in active_axes:
+                            ax = 'xyz'[i]
+                            if not (_bx[ax+'lo'] - tol_geom <= _p[i] <= _bx[ax+'hi'] + tol_geom):
+                                return False
+                    return True
+
+                def _edge_out_dom(_di):
+                    _sp = _specs_all[_di] if _di < len(_specs_all) else None
+                    if _sp is not None:
+                        _axb = _sp.get('axial_bounds')
+                        if _axb is not None:
+                            _ax = _sp['axis']
+                            _a_vals = [p[_ax] for p in pts_3d]
+                            if max(_a_vals) < _axb[0] - tol_geom or min(_a_vals) > _axb[1] + tol_geom:
+                                return True
+                        return all([_round_dist_part(p, _sp) > _sp['radius'] + tol_geom for p in pts_part])
+                    _bx = md_boxes[_di]
+                    for i in active_axes:
+                        ax = 'xyz'[i]
+                        _vals = [p[i] for p in pts_3d]
+                        if max(_vals) < _bx[ax+'lo'] - tol_geom or min(_vals) > _bx[ax+'hi'] + tol_geom:
+                            return True
+                    return False
+
+                if any([_edge_in_dom(_di) for _di in range(len(md_boxes))]):
                     fine_edges.append(edge)
-                elif is_fully_outside:
+                elif all([_edge_out_dom(_di) for _di in range(len(md_boxes))]):
                     edge_len = math.sqrt((x2-x1)**2 + (y2-y1)**2 + (z2-z1)**2)
                     if edge_len >= outer_mesh_size * 0.1:
                         coarse_edges.append(edge)
                 else:
-                    # Transition edges (radial lines spanning from BD to PAD boundary) are left unseeded
-                    # so Abaqus Free Mesher can naturally and smoothly grade the elements along them!
+                    # Transition edges (radial lines spanning from BD to PAD/outer boundary) stay unseeded for smooth gradation
                     pass
 
             else:
@@ -2719,19 +2977,63 @@ def run_meshing_process():
                     if _box[_ax + 'lo'] < _mb[_a] - tol or _box[_ax + 'hi'] > _mb[_a + 3] + tol:
                         print('CRITICAL WARNING: MD domain {} extends outside the FE model in {} (model spans {:.3f}..{:.3f}); part of that domain and its bridge falls outside the FE part.'.format(_di + 1, _ax, _mb[_a], _mb[_a + 3]))
                         break
+        global round_specs
+        round_specs = _resolve_round_specs(params, md_boxes, fe_dimensionality == '2d', dropped_axis, bridge_thickness, tol)
+        if any(round_specs) and fe_element_shape != 'tet':
+            raise ValueError("md_region_shape = 'round' requires fe_element_shape 'tet' (got '{}').".format(params.get('fe_element_shape')))
+
         sectioning_param = str(params.get('sectioning', 'auto')).lower()
         if sectioning_param == 'auto':
             sectioning_param = 'csg' if fe_element_shape == 'tet' else 'datum'
+        if any(round_specs) and not _file_mode and sectioning_param != 'csg':
+            print("  INFO: round MD regions need localized CSG sectioning; overriding sectioning='{}'.".format(sectioning_param))
+            sectioning_param = 'csg'
 
         overall_part_bounds, physical_partition_coords, md_interface_bounds, boun_set_bounds = calculate_dimensions(
             lammps_box_orig, fe_min_coords, fe_max_coords, bridge_thickness, tol, full_elem_bridge,
             cut_width, cut_shift, notch_width, notch_normal, notch_plane, notch_shift, notch_depth,
             have_padding, default_mesh_size, sectioning_param
         )
-        if len(md_boxes) > 1 and sectioning_param != 'csg':
+        face_merge = max(10.0 * tol, 0.005 * float(default_mesh_size))
+        for _i, _spec in enumerate(round_specs):
+            if _spec is not None and _spec['kind'] == 'cylinder' and not _spec.get('is_2d') and _spec['axis'] is not None:
+                _ax_name = 'xyz'[_spec['axis']]
+                _alo, _ahi = _spec['axial_bounds']
+                _blo = boun_set_bounds.get(_ax_name + '_min', _alo)
+                _bhi = boun_set_bounds.get(_ax_name + '_max', _ahi)
+                if abs(_alo - _blo) <= face_merge:
+                    _alo = _blo
+                if abs(_ahi - _bhi) <= face_merge:
+                    _ahi = _bhi
+                _spec['axial_bounds'] = (_alo, _ahi)
+        for _i, _spec in enumerate(round_specs):
+            if _spec is None:
+                continue
+            _out = []
+            if fe_dimensionality == '2d':
+                for _k, _ax_idx in enumerate(kept_axes):
+                    _ax = 'xyz'[_ax_idx]
+                    if _spec['center'][_k] - _spec['radius'] < boun_set_bounds[_ax + '_min'] - tol or _spec['center'][_k] + _spec['radius'] > boun_set_bounds[_ax + '_max'] + tol:
+                        _out.append(_ax)
+            else:
+                for _k in _spec['cross']:
+                    _ax = 'xyz'[_k]
+                    if _spec['center'][_k] - _spec['radius'] < boun_set_bounds[_ax + '_min'] - tol or _spec['center'][_k] + _spec['radius'] > boun_set_bounds[_ax + '_max'] + tol:
+                        _out.append(_ax)
+            if _out:
+                print('CRITICAL WARNING: round MD region {} exceeds the FE part along {}; the bridge partly falls outside the FE domain.'.format(_i + 1, _out))
+        if len(md_boxes) > 1 and (sectioning_param != 'csg' or (_file_mode and not any(round_specs))):
             plane_merge = max(10.0 * tol, 0.005 * default_mesh_size)  # merge nearly coincident box faces of neighbouring domains to avoid sliver cells
-            for axis in 'xyz':
-                extra = [box[axis+side] for box in md_cores + (md_boxes if full_elem_bridge else []) for side in ('lo', 'hi')]
+            for axis_idx, axis in enumerate('xyz'):
+                extra = []
+                for _di in range(len(md_boxes)):
+                    _sp = round_specs[_di]
+                    if _sp is None:
+                        for src in ([md_cores[_di]] + ([md_boxes[_di]] if full_elem_bridge else [])):
+                            for side in ('lo', 'hi'):
+                                extra.append(src[axis + side])
+                    elif _sp.get('axis') == axis_idx and _sp.get('axial_bounds') is not None:
+                        extra.extend(_sp['axial_bounds'])
                 coords = sorted(set(physical_partition_coords[axis] + [v for v in extra if overall_part_bounds[axis+'_min'] + tol < v < overall_part_bounds[axis+'_max'] - tol]))
                 merged, group = [], []
                 for coord in coords:
@@ -2744,7 +3046,7 @@ def run_meshing_process():
                     print('  Snapped nearly coincident section planes on axis {} (tolerance {}).'.format(axis.upper(), plane_merge))
                 physical_partition_coords[axis] = merged
         print("  Final partition coordinates: " + "; ".join("{}: {}".format(axis.upper(), ["{:.4f}".format(c) for c in physical_partition_coords[axis]]) for axis in 'xyz'))
-        myPart = create_partitioned_part(myModel, part_name, overall_part_bounds, physical_partition_coords, tol, lammps_box_orig, md_interface_bounds)
+        myPart = create_partitioned_part(myModel, part_name, overall_part_bounds, physical_partition_coords, tol, lammps_box_orig, md_interface_bounds, boun_set_bounds)
 
         set_tol = max(tol, 10.0 * tol, 0.005 * default_mesh_size)  # merged section planes may sit just outside a box
         if myPart:
@@ -2764,7 +3066,7 @@ def run_meshing_process():
                 print("\nSkipping 'iface' node set creation as per 'have_iface = False'.")
 
             if bridge_cellset:
-                split_bridge_sets_from_mesh(myPart, set_tol)
+                split_bridge_sets_from_mesh(myPart, set_tol, lammps_box_orig)
 
             if myPart.elements :
                 myAssembly = myModel.rootAssembly

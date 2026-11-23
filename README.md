@@ -13,6 +13,7 @@ The workflow is orchestrated through a series of Python scripts that use Gmsh or
 - **Fracture Mechanics**: Optionally introduces pre-cracks into the model.
     - **Notches**: Create notches starting from the outer surface/edge with configurable width, depth, and orientation.
     - **Cutouts**: Insert internal voids or channels (elliptical or cuboid) through the entire model.
+- **Round MD Regions**: Optionally shapes MD region as inscribed sphere or cylinder (enveloped by round FE/bridging region) instead of cube-shaped box.
 - **Multiple MD Systems in One Setup**: Optionally places several independently configurable MD regions (each from its own LAMMPS data file) inside a single shared FE domain, each with its own boundary treatment and bridging domain.
 - **Periodic Boundary Support**: Post-processes the generated mesh to ensure node-for-node alignment for hex/quad meshes, allowing node-based affine constraints to establish mesh periodicity.
 - **Custom Boundary Sets**: Allows defining arbitrary point, line, strip, and patch sets on FE boundary surfaces.
@@ -61,6 +62,7 @@ All model parameters are defined within the `ParamConfig` class in the **`FEMDco
 Key configurable aspects include:
 - FE domain geometry (rectangular, circular, or a CAD file; 3D or 2D) and bridging region thickness.
 - Placement of each MD region (original coordinates, a custom center, or centered on the FE domain).
+- Shape of each MD region (rectangular box, or an inscribed sphere/cylinder).
 - Mesh parameters (element shape, sizing, and coarsening).
 - Custom boundary sets (e.g., using `boundary_sets.json`).
 - Cut and notch parameters for fracture studies.

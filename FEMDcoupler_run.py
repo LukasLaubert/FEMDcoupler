@@ -77,7 +77,7 @@ def execute_fe_worker(json_file):
         needs_lammps_output = do_pre or do_post or do_equil
         waits_externally = exec_mode in ('slurm', 'cluster', 'manual')
 
-        if not params.get('md_domains') and needs_lammps_output and waits_externally:
+        if not params.get('md_domains') and needs_lammps_output and waits_externally and str(params.get('md_region_shape', 'box')).lower() != 'round':
             output_file_base = os.path.abspath(params.get('output_file', ''))
             if do_post:
                 target_data_path = output_file_base + "_3bounTrunPostMin.data"
@@ -337,6 +337,7 @@ _MD_PARAMETERS = {
     'truncate_chains', 'remove_molecules_threshold', 'remove_bridge_interactions',
     'md_remove_shape', 'cut_width', 'cut_shift', 'notch_width', 'notch_normal',
     'notch_plane', 'notch_shift', 'notch_depth', 'lammps_potential_file',
+    'md_region_shape',
     'lammps_units', 'lammps_pressure_target', 'lammps_kill_stray_distance',
     'lammps_fixed_boun_extension', 'lammps_export_fixed_boundary',
     'lammps_neutralize_dipole', 'lammps_minimization', 'lammps_min_style',
@@ -471,6 +472,8 @@ def _resolve_domain_values(name, value, count):
 
 def _resolve_multidomain_params(params, domains, combined=False, setup_index=0, setup_count=1):
     """Resolve per-domain values; in combined mode, outer lists select setups."""
+    if isinstance(params.get('have_padding'), list):
+        raise ValueError('have_padding is global to every MD domain; provide a single value, not one per domain.')
     resolved = [dict(params, lammps_file=os.path.abspath(path).replace('\\', '/')) for path in domains]
     for name in _MD_PARAMETERS.intersection(params):
         value = params[name]
@@ -495,6 +498,34 @@ def _resolve_multidomain_params(params, domains, combined=False, setup_index=0, 
     return resolved
 
 
+def _validate_round_md(params_dict):
+    """Validate md_region_shape and drop LAMMPS preprocessing for round MD regions."""
+    shape = params_dict.get('md_region_shape', 'box')
+    if isinstance(shape, list):
+        raise ValueError("md_region_shape as a list is only valid in multi_domain/combined mode; provide 'box' or 'round'.")
+    shape = str(shape).lower()
+    if shape not in ('box', 'round'):
+        raise ValueError("Invalid md_region_shape {!r}; use 'box' or 'round'.".format(params_dict.get('md_region_shape')))
+    if shape == 'box':
+        return
+    elem = str(params_dict.get('fe_element_shape', 'hex')).lower()
+    if elem not in ('tet', 'tri'):
+        raise ValueError("md_region_shape = 'round' requires fe_element_shape 'tet' or 'tri'; a curved MD/FE interface cannot follow a structured hex/quad grid.")
+    asc = params_dict.get('anchor_symmetric_correction', False)
+    if asc is True or (asc not in (False, None, 0) and (isinstance(asc, bool) or not isinstance(asc, int) or asc < 0)):
+        raise ValueError("anchor_symmetric_correction=True is only defined for box MD regions; for md_region_shape = 'round' set a non-negative integer patch count or False/0/None.")
+    if params_dict.get('lammps_minimization') or params_dict.get('lammps_equilibration'):
+        print("WARNING: md_region_shape = 'round' skips LAMMPS preprocessing (minimization/equilibration not supported yet for round MD regions).")
+        params_dict['lammps_minimization'] = False
+        params_dict['lammps_equilibration'] = False
+        params_dict['lammps_preprocessing_skipped'] = 'round_md'
+    if not params_dict.get('fe_model_file') and params_dict.get('circular_burrito_radius') is None:
+        umin = [None if v is False else v for v in params_dict.get('fe_min_coords', [None, None, None])]
+        umax = [None if v is False else v for v in params_dict.get('fe_max_coords', [None, None, None])]
+        open_axes = [i for i in range(3) if umin[i] is None or umax[i] is None]
+        if len(open_axes) > 1:
+            raise ValueError("md_region_shape = 'round' does not support sandwich setups (open directions {}); bound all but at most one FE direction or use 'box'.".format(['xyz'[i] for i in open_axes]))
+
 def generate_json_configs(params_path=None):
     Config = load_param_config(params_path)
     
@@ -516,6 +547,8 @@ def generate_json_configs(params_path=None):
         setup_inputs = [files] if mode == 'multi_domain' else [[item] for item in files]
     if any(not setup for setup in setup_inputs):
         raise ValueError('Each setup must contain at least one MD input.')
+    if isinstance(getattr(Config, 'have_padding', True), list):
+        raise ValueError('have_padding is global to every MD domain; provide a single value, not one per domain.')
 
     # 2. Expand output_files
     o_val = getattr(Config, 'output_file', "default_output")
@@ -625,6 +658,11 @@ def generate_json_configs(params_path=None):
 
         # Inject the pre-loaded boundary features into the worker payload
         params_dict['boundary_features'] = global_boundary_features
+        if params_dict.get('md_domains'):
+            for _domain in params_dict['md_domains']:
+                _validate_round_md(_domain)
+        else:
+            _validate_round_md(params_dict)
         
         out_dir = os.path.dirname(abs_output)
         if out_dir and not os.path.exists(out_dir):
