@@ -386,6 +386,7 @@ def _add_round_tool_instances(model_obj, asm, name_prefix, idx, spec, bridge_t, 
 bridge_thickness = params['bridge_thickness']
 default_mesh_size = params['default_mesh_size']
 mesh_coarsening_factor = params.get('mesh_coarsening_factor', None)
+mesh_coarsening_thickness = params.get('mesh_coarsening_thickness', None)
 tol = params['tol']
 
 generate_logs = params.get('generate_logs', False)
@@ -445,6 +446,8 @@ if scale_factor != 1.0:
     if circular_burrito_radius is not None: circular_burrito_radius *= scale_factor
     bridge_thickness *= scale_factor
     default_mesh_size *= scale_factor
+    if mesh_coarsening_thickness is not None and float(mesh_coarsening_thickness) > 0:
+        mesh_coarsening_thickness = float(mesh_coarsening_thickness) * scale_factor
     tol = max(tol * scale_factor, 1e-6)
     
     def _scale_opt(v):
@@ -2541,7 +2544,8 @@ def create_custom_boundary_sets(part_obj, boundary_features, overall_part_bounds
 
 
 def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset_flag, mesh_md_region_flag, mesh_cutout_region_flag,
-                                      coarsening_factor, md_iface_bounds, bridge_thick, tol_geom, lammps_box):
+                                      coarsening_factor, md_iface_bounds, bridge_thick, tol_geom, lammps_box,
+                                      coarsening_thickness=None):
     print("\nAssigning mesh controls and generating mesh for '{}'...".format(part_obj.name))
     is_2d = fe_dimensionality == '2d'
     if is_2d and not part_obj.faces: raise ValueError("Part '{}' has no faces to mesh.".format(part_obj.name))
@@ -2623,6 +2627,7 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
 
     # Evaluate coarsening/refinement
     eff_coarsening = coarsening_factor if (coarsening_factor is not None and coarsening_factor > 0) else 1.0
+    eff_thick = float(coarsening_thickness) if (coarsening_thickness is not None and float(coarsening_thickness) > 0) else None
     outer_mesh_size = mesh_size_global * eff_coarsening
 
     # Seed the whole part globally with the outer size first
@@ -2630,7 +2635,11 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
     print("  Seeded entire part globally with size={:.3f}".format(outer_mesh_size))
 
     if eff_coarsening != 1.0:
-        print("  Applying local inner mesh size={:.3f} for coarsening factor={}".format(mesh_size_global, eff_coarsening))
+        if eff_thick is not None:
+            print("  Applying local inner mesh size={:.3f} for coarsening factor={} (transition thickness={:.3f})".format(
+                mesh_size_global, eff_coarsening, eff_thick))
+        else:
+            print("  Applying local inner mesh size={:.3f} for coarsening factor={}".format(mesh_size_global, eff_coarsening))
         
         # Pure MD bounds (Core block)
         md_x_min = md_iface_bounds['xlo'] - tol_geom
@@ -2655,6 +2664,37 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
             
         fine_edges = []
         coarse_edges = []
+        graded_buckets = {}
+        active_axes = [i for i in range(3) if not is_2d or i != dropped_axis]
+        _specs_all = globals().get('round_specs') or []
+
+        def _dist_to_md_domains(pt_part, pt_3d):
+            best = None
+            for _di in range(len(md_boxes)):
+                _sp = _specs_all[_di] if _di < len(_specs_all) else None
+                if _sp is not None:
+                    d_rad = max(0.0, _round_dist_part(pt_part, _sp) - _sp['radius'])
+                    _axb = _sp.get('axial_bounds')
+                    if _axb is not None:
+                        _ax = _sp['axis']
+                        d_ax = max(0.0, _axb[0] - pt_3d[_ax], pt_3d[_ax] - _axb[1])
+                        d_dom = max(d_rad, d_ax)
+                    else:
+                        d_dom = d_rad
+                else:
+                    _bx = md_boxes[_di]
+                    d_dom = max([max(0.0, _bx['xyz'[i]+'lo'] - pt_3d[i], pt_3d[i] - _bx['xyz'[i]+'hi']) for i in active_axes]) if active_axes else 0.0
+                if best is None or d_dom < best:
+                    best = d_dom
+            return best if best is not None else 0.0
+
+        def _edge_length(edge_obj, p1, p2, n_verts, fallback_len):
+            if n_verts > 1:
+                return math.sqrt((p2[0]-p1[0])**2 + (p2[1]-p1[1])**2 + (p2[2]-p1[2])**2)
+            try:
+                return edge_obj.getSize(printResults=False)
+            except Exception:
+                return fallback_len
         
         for edge in part_obj.edges:
 
@@ -2683,8 +2723,6 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
                     pts_3d = [tuple(map_2d_to_3d((p[0], p[1]), dropped_axis_val=dropped_center)) for p in pts_part]
                 else:
                     pts_3d = [(p[0], p[1], p[2]) for p in pts_part]
-                active_axes = [i for i in range(3) if not is_2d or i != dropped_axis]
-                _specs_all = globals().get('round_specs') or []
 
                 def _edge_in_dom(_di):
                     _sp = _specs_all[_di] if _di < len(_specs_all) else None
@@ -2719,8 +2757,17 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
                 if any([_edge_in_dom(_di) for _di in range(len(md_boxes))]):
                     fine_edges.append(edge)
                 elif all([_edge_out_dom(_di) for _di in range(len(md_boxes))]):
-                    edge_len = math.sqrt((x2-x1)**2 + (y2-y1)**2 + (z2-z1)**2)
-                    if edge_len >= outer_mesh_size * 0.1:
+                    edge_len = _edge_length(edge, (x1, y1, z1), (x2, y2, z2), len(v_indices), outer_mesh_size)
+                    if eff_thick is not None:
+                        d_edge = min([_dist_to_md_domains(p_p, p_3) for p_p, p_3 in zip(pts_part, pts_3d)])
+                        if d_edge < eff_thick:
+                            frac = int(round((d_edge / eff_thick) * 8.0)) / 8.0
+                            target_sz = mesh_size_global + (outer_mesh_size - mesh_size_global) * frac
+                            if edge_len >= target_sz * 0.1:
+                                graded_buckets.setdefault(target_sz, []).append(edge)
+                        elif edge_len >= outer_mesh_size * 0.1:
+                            coarse_edges.append(edge)
+                    elif edge_len >= outer_mesh_size * 0.1:
                         coarse_edges.append(edge)
                 else:
                     # Transition edges (radial lines spanning from BD to PAD/outer boundary) stay unseeded for smooth gradation
@@ -2736,10 +2783,28 @@ def assign_mesh_controls_and_generate(part_obj, mesh_size_global, bridge_cellset
                 midpoint = [mx, my, mz]
                 if any(all(box[axis+'lo'] - tol_geom <= midpoint[i] <= box[axis+'hi'] + tol_geom for i, axis in enumerate('xyz') if not is_2d or i != dropped_axis) for box in md_boxes):
                     fine_edges.append(edge)
+                elif eff_thick is not None:
+                    mid_part = ((v1_coords[0] + v2_coords[0]) / 2.0, (v1_coords[1] + v2_coords[1]) / 2.0,
+                                ((v1_coords[2] + v2_coords[2]) / 2.0) if not is_2d else 0.0)
+                    d_mid = _dist_to_md_domains(mid_part, midpoint)
+                    if 0.0 < d_mid < eff_thick:
+                        frac = int(round((d_mid / eff_thick) * 8.0)) / 8.0
+                        target_sz = mesh_size_global + (outer_mesh_size - mesh_size_global) * frac
+                        edge_len = _edge_length(edge, (x1, y1, z1), (x2, y2, z2), len(v_indices), target_sz)
+                        if edge_len >= target_sz * 0.1:
+                            graded_buckets.setdefault(target_sz, []).append(edge)
                 
         if fine_edges:
             part_obj.seedEdgeBySize(edges=part_module.EdgeArray(edges=fine_edges), size=mesh_size_global, deviationFactor=0.1, minSizeFactor=0.1)
             print("  Seeded {} inner edges with explicit FINE mesh size={:.3f}".format(len(fine_edges), mesh_size_global))
+
+        if graded_buckets:
+            n_graded = 0
+            for b_sz in sorted(graded_buckets.keys()):
+                b_edges = graded_buckets[b_sz]
+                part_obj.seedEdgeBySize(edges=part_module.EdgeArray(edges=b_edges), size=b_sz, deviationFactor=0.1, minSizeFactor=0.1)
+                n_graded += len(b_edges)
+            print("  Seeded {} transition-zone edges across {} graded size levels".format(n_graded, len(graded_buckets)))
             
         if coarse_edges:
             part_obj.seedEdgeBySize(edges=part_module.EdgeArray(edges=coarse_edges), size=outer_mesh_size, deviationFactor=0.1, minSizeFactor=0.1)
@@ -3058,7 +3123,7 @@ def run_meshing_process():
             if bridge_cellset:
                 create_bd_geometry_set(myPart, lammps_box_orig, set_tol)
 
-            assign_mesh_controls_and_generate(myPart, default_mesh_size, bridge_cellset, mesh_md_region, mesh_cutout_region, mesh_coarsening_factor, md_interface_bounds, bridge_thickness, tol, lammps_box_orig)
+            assign_mesh_controls_and_generate(myPart, default_mesh_size, bridge_cellset, mesh_md_region, mesh_cutout_region, mesh_coarsening_factor, md_interface_bounds, bridge_thickness, tol, lammps_box_orig, mesh_coarsening_thickness)
 
             if have_iface:
                 create_iface_nodes(myPart)

@@ -164,6 +164,104 @@ def execute_fe_worker(json_file):
             pass
         sys.exit(1)
 
+def _run_bounded_worker_pool(cmds, max_parallel, err_label):
+    """Run commands with at most max_parallel concurrent subprocesses."""
+    active = []
+    pending = list(cmds)
+    try:
+        while pending or active:
+            while pending and len(active) < max_parallel:
+                active.append(subprocess.Popen(pending.pop(0), stdin=subprocess.DEVNULL))
+            still_running = []
+            for worker in active:
+                rc = worker.poll()
+                if rc is None:
+                    still_running.append(worker)
+                elif rc != 0:
+                    raise RuntimeError('{} failed with exit code {}.'.format(err_label, rc))
+            active = still_running
+            if active:
+                time.sleep(0.2)
+    finally:
+        for worker in active:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait()
+
+
+def _finish_bounds_barrier(bounds_files, group_file, md_domains):
+    """Verify per-domain bounds files exist, write group barrier atomically, and clean up bounds files."""
+    if not all(os.path.isfile(path) for path in bounds_files):
+        raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
+    bounds = []
+    for path in bounds_files:
+        with open(path) as f:
+            box = json.load(f)
+        bounds.append({axis + side: box[axis][i] for axis in 'xyz' for i, side in enumerate(('lo', 'hi'))})
+    geometry = {'md_domain_bounds': bounds, 'md_domains': md_domains}
+    with open(group_file + '.tmp', 'w') as f:
+        json.dump(geometry, f, indent=4)
+    os.replace(group_file + '.tmp', group_file)
+    for path in bounds_files:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _collect_cluster_outputs(cluster_dir, job_wait_targets):
+    """Poll for cluster job outputs and copy/move results into each domain's final_path."""
+    while not all(
+        (not os.path.isfile(job_path)) or os.path.exists(final_path) or os.path.exists(wait_target)
+        for _, final_path, wait_target, job_path in job_wait_targets
+    ):
+        time.sleep(1)
+    for _, final_path, wait_target, job_path in job_wait_targets:
+        if os.path.isfile(job_path) and not os.path.exists(final_path) and os.path.exists(wait_target):
+            shutil.move(wait_target, final_path)
+    for sub, final_path, _, job_path in job_wait_targets:
+        if os.path.isfile(job_path) or os.path.exists(final_path):
+            continue
+        dedup_txt = os.path.join(cluster_dir, sub, 'DEDUPLICATED.txt')
+        key = None
+        with open(dedup_txt) as f:
+            for line in f:
+                if line.startswith('Cache key:'):
+                    key = line.split(':', 1)[1].strip()
+                    break
+        if not key:
+            raise RuntimeError('Missing cache key in {}'.format(dedup_txt))
+        with open(os.path.join(cluster_dir, '.prep_' + key)) as f:
+            leader_final = f.read().strip()
+        shutil.copy2(leader_final, final_path)
+
+
+def _finalize_cluster_submit(cluster_dir, jobs):
+    """Verify .ready markers, remove them, and write submit.sh."""
+    for sub, _, _ in jobs:
+        ready_path = os.path.join(cluster_dir, sub, '.ready')
+        if not os.path.isfile(ready_path):
+            raise RuntimeError('Cluster preparation did not create {}.'.format(ready_path))
+    for sub, _, _ in jobs:
+        try:
+            os.remove(os.path.join(cluster_dir, sub, '.ready'))
+        except OSError:
+            pass
+    submit = os.path.join(cluster_dir, 'submit.sh')
+    deduplicated = 0
+    with open(submit, 'w', newline='\n') as f:
+        f.write('#!/bin/bash\nset -e\ncd "$(dirname "$0")"\n')
+        for sub, job, inp in jobs:
+            if not os.path.isfile(os.path.join(cluster_dir, sub, job)):
+                deduplicated += 1
+                continue
+            f.write('(cd "{}" && sbatch "{}" "{}")\n'.format(sub, job, inp))
+    ready_message = 'Cluster jobs ready in {}. Copy the entire folder to the cluster and run ./submit.sh.'.format(cluster_dir)
+    if deduplicated:
+        ready_message += ' {} of {} domain(s) reused an identical preprocessing result and run no separate job.'.format(deduplicated, len(jobs))
+    print(ready_message, flush=True)
+
+
 def run_md_domains(json_file):
     """Run independent MD workers and package their cluster jobs together."""
     with open(json_file) as f:
@@ -191,77 +289,89 @@ def run_md_domains(json_file):
         if os.path.exists(f):
             try: os.remove(f)
             except OSError: pass
-    workers, jobs = [], []
+    workers, jobs, job_indices = [], [], set()
+    job_wait_targets = []
     script = os.path.abspath('create_anchors_cut_notch.py')
     for index, domain in enumerate(params['md_domains'], 1):
         mode = str(domain.get('lammps_execution_mode', 'local')).lower()
-        if mode in ('slurm', 'cluster') and (domain.get('lammps_minimization') or domain.get('lammps_equilibration')):
+        needs_preprocessing = bool(domain.get('lammps_minimization') or domain.get('lammps_equilibration'))
+        if mode in ('slurm', 'cluster') and needs_preprocessing:
             sub = os.path.basename('{}{}'.format(base, index))
             if os.path.exists(os.path.join(cluster_dir, sub)):
                 raise RuntimeError('Cluster job folder already exists: {}. Choose a new output name to avoid reusing old results.'.format(os.path.join(cluster_dir, sub)))
-    for index, domain in enumerate(params['md_domains'], 1):
-        name = '{}{}'.format(base, index)
-        mode = str(domain.get('lammps_execution_mode', 'local')).lower()
-        needs_preprocessing = bool(domain.get('lammps_minimization') or domain.get('lammps_equilibration'))
-        if mode in ('slurm', 'cluster') and needs_preprocessing:
-            sub = os.path.basename(name)
             jobs.append((sub, sub + '.job', sub + '_preprocess.in'))
-        # Workers select their domain from the shared config
-        workers.append(subprocess.Popen([sys.executable, script, json_file, str(index)]))
-    try:
-        if jobs:
-            while not all(os.path.isfile(os.path.join(cluster_dir, sub, '.ready')) for sub, _, _ in jobs):
-                if any(worker.poll() not in (None, 0) for worker in workers):
-                    raise RuntimeError('An MD worker failed while preparing cluster jobs.')
+            job_indices.add(index)
+            from create_lammps_preprocess import _preprocess_result_path
+            final_path = _preprocess_result_path(domain, '{}{}'.format(base, index))
+            job_wait_targets.append((sub, final_path, os.path.join(cluster_dir, sub, os.path.basename(final_path)), os.path.join(cluster_dir, sub, sub + '.job')))
+
+    n_domains = len(params['md_domains'])
+    max_parallel = int(params.get('max_parallel_md_workers') or max(1, min(8, (getattr(os, 'cpu_count', lambda: 4)() or 4) // 2)))
+    any_fracture = any(
+        any(c is not None for c in d.get('cut_width', [None] * 3)) or d.get('notch_width') is not None
+        for d in params['md_domains']
+    )
+
+    if n_domains <= max_parallel:
+        for index in range(1, n_domains + 1):
+            workers.append(subprocess.Popen([sys.executable, script, json_file, str(index)]))
+        try:
+            if jobs:
+                while not all(os.path.isfile(os.path.join(cluster_dir, sub, '.ready')) for sub, _, _ in jobs):
+                    if any(worker.poll() not in (None, 0) for worker in workers):
+                        raise RuntimeError('An MD worker failed while preparing cluster jobs.')
+                    time.sleep(1)
+                _finalize_cluster_submit(cluster_dir, jobs)
+            while not all(os.path.isfile(path) for path in bounds_files):
+                if any(worker.poll() is not None for worker in workers):
+                    raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
                 time.sleep(1)
-            for sub, _, _ in jobs:
-                try: os.remove(os.path.join(cluster_dir, sub, '.ready'))
-                except OSError: pass
-            submit = os.path.join(cluster_dir, 'submit.sh')
-            deduplicated = 0
-            with open(submit, 'w', newline='\n') as f:
-                f.write('#!/bin/bash\nset -e\ncd "$(dirname "$0")"\n')
-                for sub, job, inp in jobs:
-                    if not os.path.isfile(os.path.join(cluster_dir, sub, job)):
-                        # Deduplicated domain: no job queued
-                        deduplicated += 1
-                        continue
-                    f.write('(cd "{}" && sbatch "{}" "{}")\n'.format(sub, job, inp))
-            ready_message = 'Cluster jobs ready in {}. Copy the entire folder to the cluster and run ./submit.sh.'.format(cluster_dir)
-            if deduplicated:
-                ready_message += ' {} of {} domain(s) reused an identical preprocessing result and run no separate job.'.format(deduplicated, len(jobs))
-            print(ready_message, flush=True)
-        while not all(os.path.isfile(path) for path in bounds_files):
-            if any(worker.poll() is not None for worker in workers):
-                raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
-            time.sleep(1)
-        bounds = []
-        for path in bounds_files:
-            with open(path) as f:
-                box = json.load(f)
-            bounds.append({axis + side: box[axis][i] for axis in 'xyz' for i, side in enumerate(('lo', 'hi'))})
-        geometry = {'md_domain_bounds': bounds, 'md_domains': params['md_domains']}
-        with open(group_file + '.tmp', 'w') as f:
-            json.dump(geometry, f, indent=4)
-        os.replace(group_file + '.tmp', group_file)
-        # The group file is the barrier; release the per-domain handshake files
-        for path in bounds_files:
-            try: os.remove(path)
-            except OSError: pass
-        while any(worker.poll() is None for worker in workers):
-            if any(worker.poll() not in (None, 0) for worker in workers):
-                raise RuntimeError('An MD domain worker failed.')
-            time.sleep(1)
-        if any(worker.returncode != 0 for worker in workers):
-            raise RuntimeError('An MD domain worker failed with exit code {}.'.format([w.returncode for w in workers]))
+            _finish_bounds_barrier(bounds_files, group_file, params['md_domains'])
+            while any(worker.poll() is None for worker in workers):
+                if any(worker.poll() not in (None, 0) for worker in workers):
+                    raise RuntimeError('An MD domain worker failed.')
+                time.sleep(1)
+            if any(worker.returncode != 0 for worker in workers):
+                raise RuntimeError('An MD domain worker failed with exit code {}.'.format([w.returncode for w in workers]))
+        except Exception as e:
+            with open(fail_file, 'w') as ff: ff.write(str(e))
+            raise
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.terminate()
+                    worker.wait()
+        return
+
+    try:
+        indices = list(range(1, n_domains + 1))
+        if jobs:
+            _run_bounded_worker_pool(
+                [[sys.executable, script, json_file, str(i), '--cluster_prepare_only'] for i in indices],
+                max_parallel, 'MD cluster preparation worker',
+            )
+            _finalize_cluster_submit(cluster_dir, jobs)
+            _collect_cluster_outputs(cluster_dir, job_wait_targets)
+
+        if any_fracture:
+            _run_bounded_worker_pool(
+                [[sys.executable, script, json_file, str(i), '--bounds_only'] + (['--skip_preprocess'] if i in job_indices else []) for i in indices],
+                max_parallel, 'MD bounds worker',
+            )
+            _finish_bounds_barrier(bounds_files, group_file, params['md_domains'])
+            _run_bounded_worker_pool(
+                [[sys.executable, script, json_file, str(i), '--skip_preprocess'] for i in indices],
+                max_parallel, 'MD domain worker',
+            )
+        else:
+            _run_bounded_worker_pool(
+                [[sys.executable, script, json_file, str(i)] + (['--skip_preprocess'] if i in job_indices else []) for i in indices],
+                max_parallel, 'MD domain worker',
+            )
+            _finish_bounds_barrier(bounds_files, group_file, params['md_domains'])
     except Exception as e:
         with open(fail_file, 'w') as ff: ff.write(str(e))
         raise
-    finally:
-        for worker in workers:
-            if worker.poll() is None:
-                worker.terminate()
-                worker.wait()
 
 
 def find_linux_terminal():

@@ -58,13 +58,14 @@ class LammpsData:
 # --- LAMMPS File Parsing ---
 def _determine_atom_style_info(atom_section_header_line):
     parts = atom_section_header_line.split('#', 1)
-    style = parts[1].strip().lower() if len(parts) > 1 else "atomic"
-    
-    mol_id_idx = 2 if 'molecular' in style or 'full' in style else None
+    raw_style = parts[1].strip().lower() if len(parts) > 1 else "atomic"
+    style = raw_style.split()[0] if raw_style else "atomic"
+
+    mol_id_idx = 2 if style in ('molecular', 'full', 'bond', 'angle') else None
     type_idx = 3 if mol_id_idx is not None else 2
     current_idx = type_idx + 1
 
-    q_idx = current_idx if 'charge' in style or 'full' in style else None
+    q_idx = current_idx if style in ('charge', 'full') else None
     if q_idx is not None: current_idx += 1
 
     return AtomStyleInfo(style, 1, mol_id_idx, type_idx, q_idx, current_idx, current_idx + 1, current_idx + 2)
@@ -86,6 +87,22 @@ def _parse_atom_line(line_str, style_info):
     except (ValueError, IndexError):
         return None
 
+def _lammps_section_name(line_str):
+    cand = line_str.split('#', 1)[0].strip()
+    words = cand.split()
+    if words and cand[0].isalpha() and all(w.replace('_', '').isalnum() for w in words):
+        return cand
+    return None
+
+
+def _lammps_header_count(line_str):
+    clean = line_str.split('#', 1)[0].strip()
+    words = clean.split()
+    if len(words) >= 2 and words[0].isdigit() and all(w.replace('_', '').isalpha() for w in words[1:]):
+        return " ".join(words[1:]), int(words[0])
+    return None, None
+
+
 def _parse_lammps_data(filepath):
     data = LammpsData()
     with open(filepath, 'r') as f:
@@ -93,9 +110,8 @@ def _parse_lammps_data(filepath):
     
     data.initial_comment = lines[0].strip()
     
-    header_keywords = ["atoms", "bonds", "angles", "dihedrals", "impropers", "atom types", "bond types", "angle types", "dihedral types", "improper types"]
-    known_sections = ["Masses", "Atoms", "Velocities", "Bonds", "Angles", "Dihedrals", "Impropers", "Pair Coeffs", "Bond Coeffs", "Angle Coeffs", "Dihedral Coeffs", "Improper Coeffs", "PairIJ Coeffs"]
-    modifiable_sections = ["Atoms", "Bonds", "Velocities", "Masses"]
+    modifiable_sections = ("Atoms", "Bonds", "Velocities", "Masses")
+    preserved_other = ("Angles", "Dihedrals", "Impropers", "Pair Coeffs", "Bond Coeffs", "Angle Coeffs", "Dihedral Coeffs", "Improper Coeffs", "PairIJ Coeffs")
     
     current_section_name = None
     line_iter = iter(lines[1:])
@@ -104,34 +120,30 @@ def _parse_lammps_data(filepath):
         if not ln: continue
         words = ln.split()
 
-        try:
-            potential_kw = " ".join(words[1:])
-            if potential_kw in header_keywords:
-                data.header_counts[potential_kw] = int(words[0])
-                current_section_name = None
+        if current_section_name is None:
+            kw, val = _lammps_header_count(ln)
+            if kw is not None:
+                data.header_counts[kw] = val
                 continue
-        except (ValueError, IndexError):
-            pass
+            if any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"]):
+                data.box_bounds_lines.append(ln)
+                if len(words) >= 4:
+                    try:
+                        lo_val, hi_val = float(words[0]), float(words[1])
+                        if "xlo xhi" in ln: data.box_dims['x'] = [lo_val, hi_val]
+                        elif "ylo yhi" in ln: data.box_dims['y'] = [lo_val, hi_val]
+                        elif "zlo zhi" in ln: data.box_dims['z'] = [lo_val, hi_val]
+                    except ValueError:
+                        pass
+                continue
 
-        if any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"]):
-            data.box_bounds_lines.append(ln)
-            if len(words) >= 4:
-                try:
-                    lo_val, hi_val = float(words[0]), float(words[1])
-                    if "xlo xhi" in ln: data.box_dims['x'] = [lo_val, hi_val]
-                    elif "ylo yhi" in ln: data.box_dims['y'] = [lo_val, hi_val]
-                    elif "zlo zhi" in ln: data.box_dims['z'] = [lo_val, hi_val]
-                except ValueError:
-                    pass
-            current_section_name = None
-            continue
-
-        section_header_candidate = ln.split('#')[0].strip()
-        if section_header_candidate in known_sections:
+        section_header_candidate = _lammps_section_name(ln)
+        if section_header_candidate:
             current_section_name = section_header_candidate
-            data.section_headers[current_section_name] = ln
-            if current_section_name not in modifiable_sections:
-                data.other_sections[current_section_name] = []
+            if current_section_name in modifiable_sections or current_section_name in preserved_other:
+                data.section_headers[current_section_name] = ln
+                if current_section_name not in modifiable_sections:
+                    data.other_sections[current_section_name] = []
             continue
 
         if current_section_name:
@@ -146,23 +158,11 @@ def _parse_lammps_data(filepath):
                 data.velocities.append([int(words[0])] + [float(p) for p in words[1:4]])
             elif current_section_name == "Masses":
                 data.masses.append(words[:2])
-            else:
+            elif current_section_name in data.other_sections:
                 data.other_sections[current_section_name].append(ln)
     return data
 
 PREVIEW_TYPE_MODES = ('unique', 'anchor_unique', 'joint')
-
-
-def _charge_signature(data):
-    """Distinct charges per source type, used to keep joint preview types physically distinct."""
-    style = data.atom_style_info
-    if style is None or style.q_idx is None:
-        return {}
-    charges = {}
-    for atom in data.atoms:
-        if 'q' in atom:
-            charges.setdefault(atom['type'], set()).add(round(float(atom['q']), 4))
-    return {old_type: tuple(sorted(values)) for old_type, values in charges.items()}
 
 
 def _is_anchor_mass(mass, anchor_mass):
@@ -180,104 +180,402 @@ def _preview_type_key(mode, source, domain_index, old_type, mass, is_generated, 
     return ('original', mass, charge_sig)
 
 
-def _combine_md_for_visualization(paths, sources, types_mode='joint', anchor_mass=1.0e-50):
-    """Combine supported, matching MD layouts without asserting potential compatibility."""
+_TOPOLOGY_SPECS = (('Bonds', 2, 'bond'), ('Angles', 3, 'angle'), ('Dihedrals', 4, 'dihedral'), ('Impropers', 4, 'improper'))
+
+
+def _read_lammps_header_counts(filepath):
+    """Stream only the LAMMPS header to extract counts without parsing atom lines."""
+    counts = OrderedDict()
+    with open(filepath, 'r') as f:
+        next(f, None)
+        for line in f:
+            ln = line.strip()
+            if not ln:
+                continue
+            if _lammps_section_name(ln):
+                break
+            kw, val = _lammps_header_count(ln)
+            if kw is not None:
+                counts[kw] = val
+    return counts
+
+
+def _iter_lammps_sections(filepath, target_sections=None):
+    """Stream a LAMMPS data file yielding (section_name, line_str) and filling meta."""
+    meta = {
+        'initial_comment': '',
+        'header_counts': OrderedDict(),
+        'box_dims': {},
+        'box_bounds_lines': [],
+        'section_headers': {},
+    }
+    remaining = set(target_sections) if target_sections is not None else None
+    current_section = None
+    with open(filepath, 'r') as f:
+        first_line = next(f, None)
+        if first_line is not None:
+            meta['initial_comment'] = first_line.strip()
+        for line in f:
+            ln = line.strip()
+            if not ln:
+                continue
+            if current_section is None:
+                kw, val = _lammps_header_count(ln)
+                if kw is not None:
+                    meta['header_counts'][kw] = val
+                    continue
+                if any(s in ln for s in ("xlo xhi", "ylo yhi", "zlo zhi")):
+                    meta['box_bounds_lines'].append(ln)
+                    words = ln.split()
+                    if len(words) >= 4:
+                        try:
+                            lo_val, hi_val = float(words[0]), float(words[1])
+                            if "xlo xhi" in ln:
+                                meta['box_dims']['x'] = [lo_val, hi_val]
+                            elif "ylo yhi" in ln:
+                                meta['box_dims']['y'] = [lo_val, hi_val]
+                            elif "zlo zhi" in ln:
+                                meta['box_dims']['z'] = [lo_val, hi_val]
+                        except ValueError:
+                            pass
+                    continue
+            section_candidate = _lammps_section_name(ln)
+            if section_candidate:
+                if remaining is not None and current_section in remaining:
+                    remaining.discard(current_section)
+                    if not remaining:
+                        break
+                current_section = section_candidate
+                meta['section_headers'][current_section] = ln
+                continue
+            if current_section is not None:
+                if remaining is None or current_section in remaining:
+                    yield current_section, ln, meta
+    yield None, None, meta
+
+
+def _parse_atom_fields(line_str, style_info):
+    """Lightweight validation/extraction of atom columns without retaining line strings."""
+    parts = line_str.split()
+    try:
+        atom_id = int(parts[style_info.id_idx - 1])
+        atom_type = int(parts[style_info.type_idx - 1])
+        float(parts[style_info.x_idx - 1])
+        float(parts[style_info.y_idx - 1])
+        float(parts[style_info.z_idx - 1])
+        mol_id = int(parts[style_info.mol_id_idx - 1]) if style_info.mol_id_idx is not None else 0
+        q_val = float(parts[style_info.q_idx - 1]) if style_info.q_idx is not None else None
+        return atom_id, atom_type, mol_id, q_val, parts
+    except (ValueError, IndexError):
+        return None
+
+
+def _resolve_combined_atom_style(styles, sources):
+    if len(set(styles)) == 1 and styles[0] in ('atomic', 'charge', 'molecular', 'full', 'bond', 'angle'):
+        return styles[0]
+    if set(styles) <= {'bond', 'angle', 'molecular'}:
+        return 'molecular' if 'molecular' in styles else ('angle' if 'angle' in styles else 'bond')
+    if set(styles) <= {'charge', 'full'} and len({os.path.normcase(os.path.abspath(s)) for s in sources}) == 1:
+        return 'full'
+    raise ValueError('Unsupported or mismatched MD atom styles: {}'.format(styles))
+
+
+def _scan_md_domains_streaming(paths, sources, types_mode='joint', anchor_mass=1.0e-50):
+    """Pass 1 of 2-pass streaming merge: validate, build type/topology maps, and collect offsets per domain."""
     if types_mode not in PREVIEW_TYPE_MODES:
         raise ValueError('merged_visualization_types={!r} is invalid; use one of {}.'.format(
             types_mode, ', '.join(PREVIEW_TYPE_MODES)))
     print("Merged preview atom types: '{}'".format(types_mode))
-    datasets = [_parse_lammps_data(path) for path in paths]
-    if not datasets or len(datasets) != len(sources):
+    if not paths or len(paths) != len(sources):
         raise ValueError('Expected one source filename per prepared MD domain.')
-    styles = [d.atom_style_info.style_name if d.atom_style_info else None for d in datasets]
-    if len(set(styles)) == 1 and styles[0] in ('atomic', 'charge', 'molecular', 'full'):
-        output_style = styles[0]
-    elif set(styles) <= {'charge', 'full'} and len({os.path.normcase(os.path.abspath(source)) for source in sources}) == 1:
-        output_style = 'full'
-    else:
-        raise ValueError('Unsupported or mismatched MD atom styles: {}'.format(styles))
-    combined = LammpsData()
-    combined.initial_comment = 'Combined FE/MD visualization only; not a simulation input'
-    combined.atom_style_info = _determine_atom_style_info('Atoms # ' + output_style)
-    combined.section_headers = {'Atoms': 'Atoms # ' + output_style, 'Masses': 'Masses'}
-    combined.other_sections = OrderedDict((name, []) for name in ('Angles', 'Dihedrals', 'Impropers'))
-    type_map, mass_map, original_types = {}, {}, {}
+
+    original_types = {}
     for source in sources:
-        source = os.path.normcase(os.path.abspath(source))
-        if source not in original_types:
-            original_types[source] = _parse_lammps_data(source).header_counts.get('atom types', 0)
+        norm_src = os.path.normcase(os.path.abspath(source))
+        if norm_src not in original_types:
+            original_types[norm_src] = _read_lammps_header_counts(norm_src).get('atom types', 0)
+
+    type_map, mass_map, topology_types = {}, {}, {}
+    combined_box_dims = {}
     next_ids = {'atom': 0, 'molecule': 0, 'bond': 0, 'angle': 0, 'dihedral': 0, 'improper': 0}
-    topology_types = {}
-    topology = [('Bonds', 2, 'bond'), ('Angles', 3, 'angle'), ('Dihedrals', 4, 'dihedral'), ('Impropers', 4, 'improper')]
-    include_velocities = any(d.velocities for d in datasets)
-    for domain_index, (data, source) in enumerate(zip(datasets, sources)):
-        source = os.path.normcase(os.path.abspath(source))
-        masses = {int(m[0]): m[1] for m in data.masses}
-        charge_sigs = _charge_signature(data) if types_mode == 'joint' else {}
-        atom_ids, molecule_ids = {}, {}
-        velocities = {v[0]: v[1:] for v in data.velocities}
-        info = data.atom_style_info
-        for atom in data.atoms:
-            old_id, old_type = atom['id'], atom['type']
-            if old_id in atom_ids or old_type not in masses:
-                raise ValueError('Duplicate atom ID or missing mass in MD domain.')
+    styles = []
+    domain_summaries = []
+    first_atom_parts = None
+    first_atom_style = None
+    include_velocities = False
+    topo_by_section = {sec: (atom_cnt, kind) for sec, atom_cnt, kind in _TOPOLOGY_SPECS}
+
+    for domain_index, (path, source) in enumerate(zip(paths, sources)):
+        norm_src = os.path.normcase(os.path.abspath(source))
+        orig_type_count = original_types[norm_src]
+        masses = {}
+        style_info = None
+        domain_atom_ids = set()
+        domain_mols = set()
+        domain_charges = {}
+        seen_types_set = set()
+        seen_types_order = []
+        deferred_topo = []
+        seen_atoms = False
+        has_velocities = False
+        atom_offset = next_ids['atom']
+        mol_offset = next_ids['molecule']
+        topo_offsets = {kind: next_ids[kind] for _, _, kind in _TOPOLOGY_SPECS}
+        topo_counts = {kind: 0 for _, _, kind in _TOPOLOGY_SPECS}
+        domain_atom_count = 0
+        meta = None
+
+        for section, ln, meta in _iter_lammps_sections(path):
+            if section is None:
+                break
+            if section == 'Masses':
+                words = ln.split()
+                if len(words) >= 2:
+                    masses[int(words[0])] = words[1]
+            elif section == 'Atoms':
+                seen_atoms = True
+                if style_info is None:
+                    style_info = _determine_atom_style_info(meta['section_headers']['Atoms'])
+                parsed = _parse_atom_fields(ln, style_info)
+                if parsed is None:
+                    continue
+                old_id, old_type, old_mol, q_val, parts = parsed
+                if old_id in domain_atom_ids or old_type not in masses:
+                    raise ValueError('Duplicate atom ID or missing mass in MD domain.')
+                domain_atom_ids.add(old_id)
+                domain_atom_count += 1
+                if first_atom_parts is None:
+                    first_atom_parts = list(parts)
+                    first_atom_style = style_info.style_name
+                if old_type not in seen_types_set:
+                    seen_types_set.add(old_type)
+                    seen_types_order.append(old_type)
+                if types_mode == 'joint' and q_val is not None:
+                    domain_charges.setdefault(old_type, set()).add(round(q_val, 4))
+                if style_info.mol_id_idx is not None and old_mol > 0:
+                    domain_mols.add(old_mol)
+            elif section == 'Velocities':
+                has_velocities = True
+                include_velocities = True
+            elif section in topo_by_section:
+                atom_count, kind = topo_by_section[section]
+                fields = list(map(int, ln.split()))
+                if len(fields) != atom_count + 2:
+                    raise ValueError('Unsupported or inconsistent {} topology.'.format(section))
+                if seen_atoms:
+                    if any(a not in domain_atom_ids for a in fields[2:]):
+                        raise ValueError('Unsupported or inconsistent {} topology.'.format(section))
+                    type_key = (norm_src, kind, fields[1])
+                    if type_key not in topology_types:
+                        topology_types[type_key] = 1 + max([v for k, v in topology_types.items() if k[1] == kind] or [0])
+                    next_ids[kind] += 1
+                    topo_counts[kind] += 1
+                else:
+                    deferred_topo.append((section, kind, fields))
+
+        for section, kind, fields in deferred_topo:
+            if any(a not in domain_atom_ids for a in fields[2:]):
+                raise ValueError('Unsupported or inconsistent {} topology.'.format(section))
+            type_key = (norm_src, kind, fields[1])
+            if type_key not in topology_types:
+                topology_types[type_key] = 1 + max([v for k, v in topology_types.items() if k[1] == kind] or [0])
+            next_ids[kind] += 1
+            topo_counts[kind] += 1
+
+        styles.append(style_info.style_name if style_info else None)
+        charge_sigs = (
+            {t: tuple(sorted(vals)) for t, vals in domain_charges.items()}
+            if types_mode == 'joint' else {}
+        )
+        domain_type_map = {}
+        for old_type in seen_types_order:
             mass = float(masses[old_type])
-            key = _preview_type_key(types_mode, source, domain_index, old_type, mass,
-                                    old_type > original_types[source],
-                                    _is_anchor_mass(mass, anchor_mass),
-                                    charge_sigs.get(old_type),
-                                    original_types[source])
+            key = _preview_type_key(
+                types_mode, norm_src, domain_index, old_type, mass,
+                old_type > orig_type_count, _is_anchor_mass(mass, anchor_mass),
+                charge_sigs.get(old_type), orig_type_count,
+            )
             if key not in type_map:
                 type_map[key] = len(type_map) + 1
                 mass_map[type_map[key]] = masses[old_type]
-            next_ids['atom'] += 1
-            atom_ids[old_id] = next_ids['atom']
-            parts = list(atom['original_parts'])
-            if info.style_name == 'charge' and output_style == 'full':
-                parts.insert(1, '0')
-            output_info = combined.atom_style_info
-            parts[output_info.id_idx-1] = str(next_ids['atom'])
-            parts[output_info.type_idx-1] = str(type_map[key])
-            if output_info.mol_id_idx is not None:
-                old_mol = int(parts[output_info.mol_id_idx-1])
-                if old_mol > 0 and old_mol not in molecule_ids:
-                    next_ids['molecule'] += 1
-                    molecule_ids[old_mol] = next_ids['molecule']
-                parts[output_info.mol_id_idx-1] = str(molecule_ids.get(old_mol, 0))
-            combined.atoms.append(_parse_atom_line(' '.join(parts), output_info))
-            if include_velocities:
-                combined.velocities.append([next_ids['atom']] + velocities.get(old_id, [0.0, 0.0, 0.0]))
-        for section, atom_count, kind in topology:
-            entries = data.bonds if section == 'Bonds' else data.other_sections.get(section, [])
-            for entry in entries:
-                fields = list(map(int, entry if section == 'Bonds' else entry.split()))
-                if len(fields) != atom_count + 2 or any(atom not in atom_ids for atom in fields[2:]):
-                    raise ValueError('Unsupported or inconsistent {} topology.'.format(section))
-                type_key = (source, kind, fields[1])
-                if type_key not in topology_types:
-                    topology_types[type_key] = 1 + max([v for k, v in topology_types.items() if k[1] == kind] or [0])
-                next_ids[kind] += 1
-                remapped = [next_ids[kind], topology_types[type_key]] + [atom_ids[a] for a in fields[2:]]
-                if section == 'Bonds': combined.bonds.append(remapped)
-                else: combined.other_sections[section].append(' '.join(map(str, remapped)))
-            if entries: combined.section_headers[section] = section
+            domain_type_map[old_type] = type_map[key]
+
+        box_dims = meta['box_dims'] if meta else {}
         for axis in ('x', 'y', 'z'):
-            lo, hi = data.box_dims[axis]
-            if axis not in combined.box_dims: combined.box_dims[axis] = [lo, hi]
+            lo, hi = box_dims[axis]
+            if axis not in combined_box_dims:
+                combined_box_dims[axis] = [lo, hi]
             else:
-                combined.box_dims[axis][0] = min(combined.box_dims[axis][0], lo)
-                combined.box_dims[axis][1] = max(combined.box_dims[axis][1], hi)
-    combined.masses = [[str(k), str(v)] for k, v in sorted(mass_map.items())]
-    combined.box_bounds_lines = ['{} {} {}lo {}hi'.format(*(combined.box_dims[axis] + [axis, axis])) for axis in ('x', 'y', 'z')]
-    combined.header_counts['atoms'] = len(combined.atoms)
-    combined.header_counts['atom types'] = len(combined.masses)
-    for section, _, kind in topology:
-        entries = combined.bonds if section == 'Bonds' else combined.other_sections[section]
-        if entries:
-            combined.header_counts[kind + 's'] = len(entries)
-            combined.header_counts[kind + ' types'] = max(v for k, v in topology_types.items() if k[1] == kind)
-    if combined.velocities: combined.section_headers['Velocities'] = 'Velocities'
-    return combined
+                combined_box_dims[axis][0] = min(combined_box_dims[axis][0], lo)
+                combined_box_dims[axis][1] = max(combined_box_dims[axis][1], hi)
+
+        next_ids['atom'] += domain_atom_count
+        next_ids['molecule'] += len(domain_mols)
+        domain_summaries.append({
+            'path': path,
+            'norm_source': norm_src,
+            'style_info': style_info,
+            'type_map': domain_type_map,
+            'atom_offset': atom_offset,
+            'atom_count': domain_atom_count,
+            'mol_offset': mol_offset,
+            'has_velocities': has_velocities,
+            'topo_offsets': topo_offsets,
+            'topo_counts': topo_counts,
+        })
+        del domain_atom_ids, domain_mols, domain_charges, deferred_topo
+
+    output_style = _resolve_combined_atom_style(styles, sources)
+    output_style_info = _determine_atom_style_info('Atoms # ' + output_style)
+    if first_atom_parts is not None and first_atom_style == 'charge' and output_style == 'full':
+        first_atom_parts.insert(1, '0')
+
+    box_bounds_lines = [
+        '{} {} {}lo {}hi'.format(*(combined_box_dims[axis] + [axis, axis]))
+        for axis in ('x', 'y', 'z')
+    ]
+    return {
+        'initial_comment': 'Combined FE/MD visualization only; not a simulation input',
+        'output_style': output_style,
+        'atom_style_info': output_style_info,
+        'template_parts': first_atom_parts,
+        'box_dims': combined_box_dims,
+        'box_bounds_lines': box_bounds_lines,
+        'mass_map': mass_map,
+        'topology_types': topology_types,
+        'include_velocities': include_velocities,
+        'total_atoms': next_ids['atom'],
+        'total_bonds': next_ids['bond'],
+        'total_topo': {kind: next_ids[kind] for _, _, kind in _TOPOLOGY_SPECS},
+        'domains': domain_summaries,
+    }
+
+
+def _collect_domain_atom_id_map(path, style_info, atom_offset):
+    """Map original atom IDs to remapped global IDs (or 0-based local indices) for a single domain."""
+    id_map = {}
+    idx = 0
+    for section, ln, _ in _iter_lammps_sections(path, target_sections={'Atoms'}):
+        if section != 'Atoms':
+            continue
+        parsed = _parse_atom_fields(ln, style_info)
+        if parsed is None:
+            continue
+        idx += 1
+        id_map[parsed[0]] = atom_offset + idx
+    return id_map
+
+
+def _write_streamed_femd_lammps_file(output_filepath, summary, box_bounds_lines, new_atoms, new_bonds, new_velocities, fe_atom_type, fe_bond_type):
+    """Pass 2 of 2-pass streaming merge: write combined MD + FE LAMMPS data file section by section."""
+    output_style = summary['output_style']
+    output_info = summary['atom_style_info']
+    header_counts = OrderedDict()
+    header_counts['atoms'] = summary['total_atoms'] + len(new_atoms)
+    header_counts['atom types'] = max(len(summary['mass_map']), fe_atom_type)
+    for _, _, kind in _TOPOLOGY_SPECS:
+        cnt = summary['total_topo'][kind]
+        if cnt > 0:
+            header_counts[kind + 's'] = cnt
+            header_counts[kind + ' types'] = max(v for k, v in summary['topology_types'].items() if k[1] == kind)
+    header_counts['bonds'] = header_counts.get('bonds', 0) + len(new_bonds)
+    header_counts['bond types'] = max(header_counts.get('bond types', 0), fe_bond_type)
+
+    with open(output_filepath, 'w') as f:
+        f.write(summary['initial_comment'] + '\n\n')
+        for key, val in header_counts.items():
+            f.write('{} {}\n'.format(val, key))
+        f.write('\n' + '\n'.join(box_bounds_lines) + '\n\n')
+
+        f.write('Masses\n\n')
+        for k, v in sorted(summary['mass_map'].items()):
+            f.write('{} {}\n'.format(k, v))
+        f.write('{} 1.0e-50\n\n'.format(fe_atom_type))
+
+        f.write('Atoms # {}\n\n'.format(output_style))
+        for dom in summary['domains']:
+            info = dom['style_info']
+            type_map = dom['type_map']
+            next_atom = dom['atom_offset']
+            next_mol = dom['mol_offset']
+            molecule_ids = {} if output_info.mol_id_idx is not None else None
+            needs_mol_insert = (info.style_name == 'charge' and output_style == 'full')
+            for section, ln, _ in _iter_lammps_sections(dom['path'], target_sections={'Atoms'}):
+                if section != 'Atoms':
+                    continue
+                parsed = _parse_atom_fields(ln, info)
+                if parsed is None:
+                    continue
+                _, old_type, _, _, parts = parsed
+                next_atom += 1
+                if needs_mol_insert:
+                    parts.insert(1, '0')
+                parts[output_info.id_idx - 1] = str(next_atom)
+                parts[output_info.type_idx - 1] = str(type_map[old_type])
+                if molecule_ids is not None:
+                    old_mol = int(parts[output_info.mol_id_idx - 1])
+                    if old_mol > 0 and old_mol not in molecule_ids:
+                        next_mol += 1
+                        molecule_ids[old_mol] = next_mol
+                    parts[output_info.mol_id_idx - 1] = str(molecule_ids.get(old_mol, 0))
+                f.write(' '.join(parts) + '\n')
+            del molecule_ids
+        if new_atoms:
+            f.write('\n'.join(new_atoms) + '\n')
+        f.write('\n')
+
+        if summary['include_velocities']:
+            f.write('Velocities\n\n')
+            for dom in summary['domains']:
+                offset = dom['atom_offset']
+                count = dom['atom_count']
+                if not dom['has_velocities']:
+                    for aid in range(offset + 1, offset + count + 1):
+                        f.write('{} {:.8e} {:.8e} {:.8e}\n'.format(aid, 0.0, 0.0, 0.0))
+                    continue
+                id_map = _collect_domain_atom_id_map(dom['path'], dom['style_info'], 0)
+                vels = [None] * count
+                for section, ln, _ in _iter_lammps_sections(dom['path'], target_sections={'Velocities'}):
+                    if section != 'Velocities':
+                        continue
+                    words = ln.split()
+                    local_pos = id_map.get(int(words[0]))
+                    if local_pos is not None:
+                        vels[local_pos - 1] = (float(words[1]), float(words[2]), float(words[3]))
+                del id_map
+                for idx, vel in enumerate(vels, 1):
+                    vx, vy, vz = vel if vel is not None else (0.0, 0.0, 0.0)
+                    f.write('{} {:.8e} {:.8e} {:.8e}\n'.format(offset + idx, vx, vy, vz))
+                del vels
+            if new_velocities:
+                f.write('\n'.join(new_velocities) + '\n')
+            f.write('\n')
+
+        for section, _, kind in _TOPOLOGY_SPECS:
+            has_fe = (section == 'Bonds' and bool(new_bonds))
+            if summary['total_topo'][kind] == 0 and not has_fe:
+                continue
+            f.write(section + '\n\n')
+            for dom in summary['domains']:
+                if dom['topo_counts'][kind] == 0:
+                    continue
+                atom_ids = _collect_domain_atom_id_map(dom['path'], dom['style_info'], dom['atom_offset'])
+                next_entry = dom['topo_offsets'][kind]
+                norm_src = dom['norm_source']
+                topo_types = summary['topology_types']
+                for sec, ln, _ in _iter_lammps_sections(dom['path'], target_sections={section}):
+                    if sec != section:
+                        continue
+                    fields = list(map(int, ln.split()))
+                    next_entry += 1
+                    etype = topo_types[(norm_src, kind, fields[1])]
+                    mapped_atoms = ' '.join(str(atom_ids[a]) for a in fields[2:])
+                    f.write('{} {} {}\n'.format(next_entry, etype, mapped_atoms))
+                del atom_ids
+            if has_fe:
+                f.write('\n'.join(new_bonds) + '\n')
+            f.write('\n')
+
 
 # --- FE Mesh Data Extraction ---
 def _parse_inp_file(filepath):
@@ -426,6 +724,65 @@ def _write_json_atomic(path, data):
     with open(tmp, 'w') as f:
         json.dump(data, f, indent=4)
     os.replace(tmp, path)
+
+
+def _prepare_fe_entities(fe_nodes, fe_edges, all_nodes, fe_dimensionality, kept_axes, dropped_axis, dropped_center,
+                         max_atom_id, max_bond_id, fe_atom_type, fe_bond_type,
+                         atom_style_info, template_parts, has_velocities, box_dims, box_bounds_lines):
+    """Build FE node/edge LAMMPS lines and expand box bounds to enclose FE mesh."""
+    new_atoms, new_velocities, new_bonds = [], [], []
+    fe_node_id_to_new_atom_id = {}
+    all_fe_coords = []
+
+    for i, fe_node_id in enumerate(fe_nodes):
+        new_atom_id = max_atom_id + i + 1
+        fe_node_id_to_new_atom_id[fe_node_id] = new_atom_id
+        coords = all_nodes[fe_node_id]
+
+        if fe_dimensionality == '2d':
+            coords_3d = [0.0, 0.0, 0.0]
+            coords_3d[kept_axes[0]] = coords[0]
+            coords_3d[kept_axes[1]] = coords[1]
+            coords_3d[dropped_axis] = dropped_center
+            coords = coords_3d
+
+        all_fe_coords.append(coords)
+        new_atoms.append(_create_fe_atom_line(new_atom_id, fe_atom_type, coords, atom_style_info, template_parts))
+        if has_velocities:
+            new_velocities.append("{} 0.0 0.0 0.0".format(new_atom_id))
+
+    for i, edge in enumerate(fe_edges):
+        new_bond_id = max_bond_id + i + 1
+        atom1_id = fe_node_id_to_new_atom_id[edge[0]]
+        atom2_id = fe_node_id_to_new_atom_id[edge[1]]
+        new_bonds.append("{} {} {} {}".format(new_bond_id, fe_bond_type, atom1_id, atom2_id))
+
+    updated_bounds_lines = list(box_bounds_lines)
+    if all_fe_coords and box_dims:
+        min_fe_x = min(c[0] for c in all_fe_coords)
+        max_fe_x = max(c[0] for c in all_fe_coords)
+        min_fe_y = min(c[1] for c in all_fe_coords)
+        max_fe_y = max(c[1] for c in all_fe_coords)
+        min_fe_z = min(c[2] for c in all_fe_coords)
+        max_fe_z = max(c[2] for c in all_fe_coords)
+
+        merged_xlo = min(box_dims.get('x', [min_fe_x, max_fe_x])[0], min_fe_x)
+        merged_xhi = max(box_dims.get('x', [min_fe_x, max_fe_x])[1], max_fe_x)
+        merged_ylo = min(box_dims.get('y', [min_fe_y, max_fe_y])[0], min_fe_y)
+        merged_yhi = max(box_dims.get('y', [min_fe_y, max_fe_y])[1], max_fe_y)
+        merged_zlo = min(box_dims.get('z', [min_fe_z, max_fe_z])[0], min_fe_z)
+        merged_zhi = max(box_dims.get('z', [min_fe_z, max_fe_z])[1], max_fe_z)
+
+        tilt_lines = [ln for ln in updated_bounds_lines if not any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"])]
+        updated_bounds_lines = [
+            "{:.15g} {:.15g} xlo xhi".format(merged_xlo, merged_xhi),
+            "{:.15g} {:.15g} ylo yhi".format(merged_ylo, merged_yhi),
+            "{:.15g} {:.15g} zlo zhi".format(merged_zlo, merged_zhi)
+        ] + tilt_lines
+        print("  - Updated simulation box to enclose FE mesh: x=[{:.4g}, {:.4g}], y=[{:.4g}, {:.4g}], z=[{:.4g}, {:.4g}]".format(
+            merged_xlo, merged_xhi, merged_ylo, merged_yhi, merged_zlo, merged_zhi))
+
+    return new_atoms, new_velocities, new_bonds, updated_bounds_lines
 
 
 def _write_modified_lammps_file(output_filepath, data, new_atoms, new_bonds, new_velocities, new_atom_type, new_bond_type):
@@ -670,87 +1027,66 @@ def run_femd_merger():
         fe_nodes, fe_edges = _extract_fe_mesh_data(all_nodes, all_elements, all_sets, cellset_names)
         print("Extracted {} nodes and {} edges from FE grid.".format(len(fe_nodes), len(fe_edges)))
 
+        output_filename = os.path.basename(output_base) + "_FEMD_merged.data" if domains else os.path.splitext(os.path.basename(datafile_path))[0] + "_FEMD_merged.data"
+        output_path = os.path.join(os.path.dirname(datafile_path) or '.', output_filename)
+
         if domains:
             try:
-                lammps_data = _combine_md_for_visualization(
+                summary = _scan_md_domains_streaming(
                     data_paths, [d['lammps_file'] for d in domains],
                     str(params.get('merged_visualization_types', 'joint')),
                     float(params.get('ANCHOR_ATOM_MASS_VAL', 1.0e-50)))
             except ValueError as e:
                 print('WARNING: Joint visualization skipped: {}'.format(e))
                 return
+            print("Parsed {} atoms and {} bonds from LAMMPS data.".format(summary['total_atoms'], summary['total_bonds']))
+            if summary['total_atoms'] == 0 or not summary['template_parts']:
+                raise ValueError("LAMMPS data file contains no atoms to use as a format template.")
+
+            max_atom_id = summary['total_atoms']
+            max_bond_id = summary['total_bonds']
+            max_atom_type = max(summary['mass_map'].keys()) if summary['mass_map'] else 0
+            max_bond_type = max([v for k, v in summary['topology_types'].items() if k[1] == 'bond'] or [0])
+            fe_atom_type = max_atom_type + 1
+            fe_bond_type = max_bond_type + 1
+
+            _ka = kept_axes if fe_dimensionality == '2d' else None
+            _da = dropped_axis if fe_dimensionality == '2d' else None
+            _dc = dropped_center if fe_dimensionality == '2d' else None
+            new_atoms, new_velocities, new_bonds, updated_bounds = _prepare_fe_entities(
+                fe_nodes, fe_edges, all_nodes, fe_dimensionality, _ka, _da, _dc,
+                max_atom_id, max_bond_id, fe_atom_type, fe_bond_type,
+                summary['atom_style_info'], summary['template_parts'],
+                summary['include_velocities'], summary['box_dims'], summary['box_bounds_lines'],
+            )
+            _write_streamed_femd_lammps_file(
+                output_path, summary, updated_bounds,
+                new_atoms, new_bonds, new_velocities, fe_atom_type, fe_bond_type,
+            )
         else:
             lammps_data = _parse_lammps_data(datafile_path)
-        print("Parsed {} atoms and {} bonds from LAMMPS data.".format(len(lammps_data.atoms), len(lammps_data.bonds)))
-        
-        if not lammps_data.atoms: raise ValueError("LAMMPS data file contains no atoms to use as a format template.")
-        template_parts = lammps_data.atoms[0]['original_parts']
+            print("Parsed {} atoms and {} bonds from LAMMPS data.".format(len(lammps_data.atoms), len(lammps_data.bonds)))
+            if not lammps_data.atoms:
+                raise ValueError("LAMMPS data file contains no atoms to use as a format template.")
+            template_parts = lammps_data.atoms[0]['original_parts']
 
-        max_atom_id = max(a['id'] for a in lammps_data.atoms) if lammps_data.atoms else 0
-        max_bond_id = max(b[0] for b in lammps_data.bonds) if lammps_data.bonds else 0
-        max_atom_type = max(int(m[0]) for m in lammps_data.masses) if lammps_data.masses else 0
-        max_bond_type = max(b[1] for b in lammps_data.bonds) if lammps_data.bonds else 0
-        
-        fe_atom_type = max_atom_type + 1
-        fe_bond_type = max_bond_type + 1
+            max_atom_id = max(a['id'] for a in lammps_data.atoms) if lammps_data.atoms else 0
+            max_bond_id = max(b[0] for b in lammps_data.bonds) if lammps_data.bonds else 0
+            max_atom_type = max(int(m[0]) for m in lammps_data.masses) if lammps_data.masses else 0
+            max_bond_type = max(b[1] for b in lammps_data.bonds) if lammps_data.bonds else 0
+            fe_atom_type = max_atom_type + 1
+            fe_bond_type = max_bond_type + 1
 
-        new_atoms, new_velocities, new_bonds = [], [], []
-        fe_node_id_to_new_atom_id = {}
-        all_fe_coords = []
-        
-        has_original_velocities = bool(lammps_data.velocities)
-
-        for i, fe_node_id in enumerate(fe_nodes):
-            new_atom_id = max_atom_id + i + 1
-            fe_node_id_to_new_atom_id[fe_node_id] = new_atom_id
-            coords = all_nodes[fe_node_id]
-            
-            if fe_dimensionality == '2d':
-                coords_3d = [0.0, 0.0, 0.0]
-                coords_3d[kept_axes[0]] = coords[0]
-                coords_3d[kept_axes[1]] = coords[1]
-                coords_3d[dropped_axis] = dropped_center
-                coords = coords_3d
-                
-            all_fe_coords.append(coords)
-            new_atoms.append(_create_fe_atom_line(new_atom_id, fe_atom_type, coords, lammps_data.atom_style_info, template_parts))
-            if has_original_velocities:
-                new_velocities.append("{} 0.0 0.0 0.0".format(new_atom_id))
-
-        for i, edge in enumerate(fe_edges):
-            new_bond_id = max_bond_id + i + 1
-            atom1_id = fe_node_id_to_new_atom_id[edge[0]]
-            atom2_id = fe_node_id_to_new_atom_id[edge[1]]
-            new_bonds.append("{} {} {} {}".format(new_bond_id, fe_bond_type, atom1_id, atom2_id))
-
-        if all_fe_coords and lammps_data.box_dims:
-            min_fe_x = min(c[0] for c in all_fe_coords)
-            max_fe_x = max(c[0] for c in all_fe_coords)
-            min_fe_y = min(c[1] for c in all_fe_coords)
-            max_fe_y = max(c[1] for c in all_fe_coords)
-            min_fe_z = min(c[2] for c in all_fe_coords)
-            max_fe_z = max(c[2] for c in all_fe_coords)
-
-            merged_xlo = min(lammps_data.box_dims.get('x', [min_fe_x, max_fe_x])[0], min_fe_x)
-            merged_xhi = max(lammps_data.box_dims.get('x', [min_fe_x, max_fe_x])[1], max_fe_x)
-            merged_ylo = min(lammps_data.box_dims.get('y', [min_fe_y, max_fe_y])[0], min_fe_y)
-            merged_yhi = max(lammps_data.box_dims.get('y', [min_fe_y, max_fe_y])[1], max_fe_y)
-            merged_zlo = min(lammps_data.box_dims.get('z', [min_fe_z, max_fe_z])[0], min_fe_z)
-            merged_zhi = max(lammps_data.box_dims.get('z', [min_fe_z, max_fe_z])[1], max_fe_z)
-
-            tilt_lines = [ln for ln in lammps_data.box_bounds_lines if not any(s in ln for s in ["xlo xhi", "ylo yhi", "zlo zhi"])]
-            lammps_data.box_bounds_lines = [
-                "{:.15g} {:.15g} xlo xhi".format(merged_xlo, merged_xhi),
-                "{:.15g} {:.15g} ylo yhi".format(merged_ylo, merged_yhi),
-                "{:.15g} {:.15g} zlo zhi".format(merged_zlo, merged_zhi)
-            ] + tilt_lines
-            print("  - Updated simulation box to enclose FE mesh: x=[{:.4g}, {:.4g}], y=[{:.4g}, {:.4g}], z=[{:.4g}, {:.4g}]".format(
-                merged_xlo, merged_xhi, merged_ylo, merged_yhi, merged_zlo, merged_zhi))
-
-        output_filename = os.path.basename(output_base) + "_FEMD_merged.data" if domains else os.path.splitext(os.path.basename(datafile_path))[0] + "_FEMD_merged.data"
-        output_path = os.path.join(os.path.dirname(datafile_path) or '.', output_filename)
-        
-        _write_modified_lammps_file(output_path, lammps_data, new_atoms, new_bonds, new_velocities, fe_atom_type, fe_bond_type)
+            _ka = kept_axes if fe_dimensionality == '2d' else None
+            _da = dropped_axis if fe_dimensionality == '2d' else None
+            _dc = dropped_center if fe_dimensionality == '2d' else None
+            new_atoms, new_velocities, new_bonds, lammps_data.box_bounds_lines = _prepare_fe_entities(
+                fe_nodes, fe_edges, all_nodes, fe_dimensionality, _ka, _da, _dc,
+                max_atom_id, max_bond_id, fe_atom_type, fe_bond_type,
+                lammps_data.atom_style_info, template_parts,
+                bool(lammps_data.velocities), lammps_data.box_dims, lammps_data.box_bounds_lines,
+            )
+            _write_modified_lammps_file(output_path, lammps_data, new_atoms, new_bonds, new_velocities, fe_atom_type, fe_bond_type)
         
         print("\nSuccessfully merged FE data.")
         print("  - Added {} atoms (type {})".format(len(new_atoms), fe_atom_type))

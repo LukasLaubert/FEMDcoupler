@@ -28,11 +28,12 @@ class ParamConfig:
     fe_model_file = None                # CAD file (.step/.stp; .iges/.igs Gmsh only); ["multiple", "path/to/files", "supported"] ; planar file + fe_dimensionality = "2d" drops the thin axis, fe_dimensionality = "3d" extrudes it over the MD bounds plus padding with no bridge in the uncoupled extrusion direction
 
     # --- FE REGION & PARTITION PARAMETERS ---
-    fe_element_shape = "quad"    # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))
-    sectioning = "datum"         # "datum" (default grid slicing for hex compatibility) or "CSG" (Constructive Solid Geometry for perfectly localized domain boundaries, recommended for tet meshes)
-    bridge_thickness = 12        # FE extends this much into MD box, creating the BD
-    default_mesh_size = 10       # default mesh size, which is automatically adapted to match the domain sizes well
-    mesh_coarsening_factor = 3   # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1
+    fe_element_shape = "quad"         # "hex"/"quad" (structured Hex/Quad) or "tet"/"tri" (unstructured Tet/Tri (recommended for mesh coarsening))
+    sectioning = "datum"              # "datum" (default grid slicing for hex compatibility) or "CSG" (Constructive Solid Geometry for perfectly localized domain boundaries, recommended for tet meshes)
+    bridge_thickness = 12             # FE extends this much into MD box, creating the BD
+    default_mesh_size = 10            # default mesh size, which is automatically adapted to match the domain sizes well
+    mesh_coarsening_factor = 3        # coarsens mesh with values >1 by the factor given up to the outermost border; refines mesh with 0<values<1; disable with None or 0 or 1
+    mesh_coarsening_thickness = None  # optional transition distance outside MD/BD to reach full coarsening; None transitions up to the outermost FE boundary
     tol = 1e-6
     
     boundary_sets_file = "boundary_sets.json" # Specifies additional sets (nodes, lines, areas) as topological constraints on BOUN_* surfaces. Set to a filename (e.g., "boundary_sets.json") to enable, or None to disable.

@@ -935,6 +935,26 @@ def _cache_claim(paths, announce):
 
 def run_lammps_preprocess(params, intermediate_data_path, output_file_base):
     """LAMMPS preprocessing; identical systems reuse the first result"""
+    if params.get('lammps_cluster_prepare_only') and str(params.get('lammps_execution_mode', 'local')).lower() in ('slurm', 'cluster'):
+        shared_dir = params.get('lammps_cluster_dir')
+        if shared_dir:
+            try:
+                os.makedirs(shared_dir, exist_ok=True)
+                key = _cache_key(params, intermediate_data_path)
+                prep_lock = os.path.join(shared_dir, '.prep_' + key)
+                try:
+                    fd = os.open(prep_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        os.write(fd, _preprocess_result_path(params, output_file_base).encode('utf-8'))
+                    finally:
+                        os.close(fd)
+                except FileExistsError:
+                    _write_cluster_handshake(params, output_file_base, key)
+                    return None
+            except (OSError, IOError):
+                pass
+        return _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base)
+
     if str(os.environ.get("FEMDCOUPLER_PREPROCESS_CACHE", "1")).strip().lower() in ("0", "false", "no", "off"):
         return _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_base)
 
@@ -1099,6 +1119,8 @@ def _run_lammps_preprocess_uncached(params, intermediate_data_path, output_file_
             if not shared_cluster_dir:
                 print("Instruction: Copy folder to cluster, then: chmod 755 *; ./submit.sh")
             print("When finished, copy results back to: {}".format(os.path.dirname(final_data_path) or "."))
+            if params.get('lammps_cluster_prepare_only'):
+                return None
             wait_target = os.path.join(cluster_dir, os.path.basename(final_data_path))
         else:
             # Manual setup

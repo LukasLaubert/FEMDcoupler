@@ -1558,9 +1558,11 @@ for bf in boundary_features:
 # ==============================================================================
 print("\nConfiguring Mesh Sizing and Fields...")
 mesh_size = params['default_mesh_size']
-coarsening = params.get('mesh_coarsening_factor') or 1.0
+_raw_coarsening = params.get('mesh_coarsening_factor')
+coarsening = float(_raw_coarsening) if (_raw_coarsening is not None and float(_raw_coarsening) > 0) else 1.0
+coarsen_thick = params.get('mesh_coarsening_thickness')
 is_hex = (fe_element_shape == 'hex')
-if coarsening != 1.0 and is_hex and not is_2d:
+if coarsening != 1.0 and is_hex and not is_2d and not burrito_structured_3d:
     print('  NOTE: mesh_coarsening_factor={} does not change mapped 3D hex blocks (uniform size {}); only unstructured parts of the mesh use the coarser size.'.format(coarsening, mesh_size))
 
 gmsh.option.setNumber("Mesh.SaveGroupsOfNodes", 1)
@@ -1591,7 +1593,7 @@ if is_hex and not burrito_structured_3d and not (burrito_radius and is_2d):
                 for _bmin, _bmax, _cmin, _cmax in domain_boxes:
                     _amin = map_2d(_bmin)
                     _amax = map_2d(_bmax)
-                    _pad = bt * 2.0 + tol
+                    _pad = (float(coarsen_thick) if (coarsen_thick is not None and float(coarsen_thick) > 0) else bt * 2.0) + tol
                     if all(min(_amin[_a], _amax[_a]) - _pad <= _mid[_a] <= max(_amin[_a], _amax[_a]) + _pad for _a in range(3)):
                         _near = True
                         break
@@ -1686,8 +1688,15 @@ else:
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12 if (any_round and fracture_regions) else 0)
     # Always enforce size via MeshSizeMin/Max — setSize alone is ignored when FromPoints=0
-    gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0 if (any_round and fracture_regions) else base_size)
-    gmsh.option.setNumber("Mesh.MeshSizeMax", base_size if coarsening == 1.0 else base_size * coarsening)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0 if (any_round and fracture_regions) else min(base_size, base_size * coarsening))
+    gmsh.option.setNumber("Mesh.MeshSizeMax", max(base_size, base_size * coarsening))
+
+    def _coarsening_thickness(positive_dists, fallback_size):
+        thick = min(positive_dists) if positive_dists else fallback_size * 2
+        if coarsen_thick is not None and float(coarsen_thick) > 0:
+            cap = float(coarsen_thick)
+            thick = min(thick, cap) if positive_dists else cap
+        return thick
 
     fields = []  # pin geometric points inside the MD box so the thin BD shell keeps base_size (MeshSizeFromPoints=0 otherwise ignores them)
     pad_lo_m = map_2d(pad_min) if is_2d else pad_min
@@ -1718,17 +1727,29 @@ else:
                     chk_axes = [0, 1] if is_2d else [0, 1, 2]
                     distances = [pad_hi_m[i] - cmax_mapped[i] for i in chk_axes] + [cmin_mapped[i] - pad_lo_m[i] for i in chk_axes]
                     positive = [distance for distance in distances if distance > tol]
-                    gmsh.model.mesh.field.setNumber(field_id, "Thickness", min(positive) if positive else base_size * 2)
+                    gmsh.model.mesh.field.setNumber(field_id, "Thickness", _coarsening_thickness(positive, base_size))
                 else:
                     distances = [pad_hi_m[i] - cmax_mapped[i] for i in spec['cross']] + [cmin_mapped[i] - pad_lo_m[i] for i in spec['cross']]
                     positive = [distance for distance in distances if distance > tol]
-                    thick = min(positive) if positive else base_size * 2
+                    if not positive and spec.get('axial_bounds') is not None:
+                        ax = spec['axis']
+                        positive = [d for d in (pad_hi_m[ax] - cmax_mapped[ax], cmin_mapped[ax] - pad_lo_m[ax]) if d > tol]
+                    thick = _coarsening_thickness(positive, base_size)
                     ax_names = ('x', 'y', 'z')
                     c0, c1 = spec['cross']
                     r_expr = "sqrt(({}-({}))^2+({}-({}))^2)".format(
                         ax_names[c0], repr(spec['center'][c0]), ax_names[c1], repr(spec['center'][c1]))
-                    expr = "{}+({})*max(0.0,min(1.0,({}-({}))/({})))".format(
-                        repr(base_size), repr(base_size * coarsening - base_size), r_expr, repr(spec['radius']), repr(thick))
+                    if spec.get('axial_bounds') is not None:
+                        alo, ahi = spec['axial_bounds']
+                        ax_name = ax_names[spec['axis']]
+                        d_rad_expr = "max(0.0,{}-({}))".format(r_expr, repr(spec['radius']))
+                        d_ax_expr = "max(0.0,max(({})-({}),({})-({})))".format(repr(alo), ax_name, ax_name, repr(ahi))
+                        d_expr = "max({},{})".format(d_rad_expr, d_ax_expr)
+                        expr = "{}+({})*min(1.0,({})/({}))".format(
+                            repr(base_size), repr(base_size * coarsening - base_size), d_expr, repr(thick))
+                    else:
+                        expr = "{}+({})*max(0.0,min(1.0,({}-({}))/({})))".format(
+                            repr(base_size), repr(base_size * coarsening - base_size), r_expr, repr(spec['radius']), repr(thick))
                     gmsh.model.mesh.field.add("MathEval", field_id)
                     gmsh.model.mesh.field.setString(field_id, "F", expr)
                 fields.append(field_id)
@@ -1750,7 +1771,7 @@ else:
                 gmsh.model.mesh.field.setNumber(field_id, axis + "Max", max(cmin_mapped[i], cmax_mapped[i]) + tol)
             distances = [max(pad_hi_m[i] - cmax_mapped[i], cmin_mapped[i] - pad_lo_m[i]) for i in range(3)]
             positive = [distance for distance in distances if distance > tol]
-            gmsh.model.mesh.field.setNumber(field_id, "Thickness", min(positive) if positive else base_size * 2)
+            gmsh.model.mesh.field.setNumber(field_id, "Thickness", _coarsening_thickness(positive, base_size))
             fields.append(field_id)
     if fields:
         if len(fields) == 1:

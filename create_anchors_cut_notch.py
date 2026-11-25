@@ -26,17 +26,30 @@ params = _outer_params
 # A multi-domain run keeps one config per system. The runner passes the domain
 # index as a second argument; select that domain without writing a per-domain JSON.
 domain_index = None
+_extra_flags = set()
 if len(sys.argv) > 2:
-    try:
-        domain_index = int(sys.argv[2])
-    except ValueError:
-        raise ValueError("Domain index must be an integer, got {!r}.".format(sys.argv[2]))
+    if sys.argv[2].startswith('--'):
+        _extra_flags.update(sys.argv[2:])
+    else:
+        try:
+            domain_index = int(sys.argv[2])
+        except ValueError:
+            raise ValueError("Domain index must be an integer, got {!r}.".format(sys.argv[2]))
+        _extra_flags.update(sys.argv[3:])
+_bounds_only = '--bounds_only' in _extra_flags
+_skip_preprocess = '--skip_preprocess' in _extra_flags
+_cluster_prepare_only = '--cluster_prepare_only' in _extra_flags
+_any_fracture = False
 if params.get('md_domains'):
     if domain_index is None:
         raise RuntimeError('A multi-domain config needs a domain index: python create_anchors_cut_notch.py <config.json> <index>')
     domains = params['md_domains']
     if not 1 <= domain_index <= len(domains):
         raise ValueError('Domain index {} out of range (1..{}).'.format(domain_index, len(domains)))
+    _any_fracture = any(
+        any(c is not None for c in d.get('cut_width', [None] * 3)) or d.get('notch_width') is not None
+        for d in domains
+    )
     base = os.path.abspath(params['output_file'])
     params = dict(domains[domain_index - 1])
     params['output_file'] = '{}{}'.format(base, domain_index)
@@ -227,7 +240,7 @@ if generate_logs:
     log_dir = os.path.dirname(log_filename)
     if log_dir and not os.path.exists(log_dir):
         os.makedirs(log_dir)
-    sys.stdout = Tee(log_filename, "w")
+    sys.stdout = Tee(log_filename, "a" if _skip_preprocess else "w")
 
 # Log the header so it's captured in the file
 print("======================================================================")
@@ -259,13 +272,14 @@ def find_lammps_data_file(script_dir, specific_name=None):
 # ==============================================================================
 def _determine_atom_style_info(atom_section_header_line):
     style_comment_parts = atom_section_header_line.split('#', 1)
-    style_comment = style_comment_parts[1].strip().lower() if len(style_comment_parts) > 1 else "atomic"
-    info = {'style_name': style_comment, 'id_idx': 0, 'first_extra_col_idx': 0}
-    if 'molecular' in info['style_name'] or 'full' in info['style_name']:
+    raw_style = style_comment_parts[1].strip().lower() if len(style_comment_parts) > 1 else "atomic"
+    style_token = raw_style.split()[0] if raw_style else "atomic"
+    info = {'style_name': style_token, 'id_idx': 0, 'first_extra_col_idx': 0}
+    if style_token in ('molecular', 'full', 'bond', 'angle'):
         info['mol_id_idx'] = 1; info['type_idx'] = 2; current_idx = 3
     else:
         info['mol_id_idx'] = None; info['type_idx'] = 1; current_idx = 2
-    if 'charge' in info['style_name'] or 'full' in info['style_name']:
+    if style_token in ('charge', 'full'):
         info['q_idx'] = current_idx; current_idx += 1
     else:
         info['q_idx'] = None
@@ -307,6 +321,22 @@ def _create_anchor_atom_parts(original_atom_data, new_id, anchor_type_id_val, st
 # ==============================================================================
 # Main data parser
 # ==============================================================================
+def _lammps_section_name(line_str):
+    cand = line_str.split('#', 1)[0].strip()
+    words = cand.split()
+    if words and cand[0].isalpha() and all(w.replace('_', '').isalnum() for w in words):
+        return cand
+    return None
+
+
+def _lammps_header_count(line_str):
+    clean = line_str.split('#', 1)[0].strip()
+    words = clean.split()
+    if len(words) >= 2 and words[0].isdigit() and all(w.replace('_', '').isalpha() for w in words[1:]):
+        return " ".join(words[1:]), int(words[0])
+    return None, None
+
+
 def _parse_lammps_data_simplified(filepath):
     data = {
         'initial_comment': "", 'ordered_header_count_keys': [],
@@ -314,11 +344,7 @@ def _parse_lammps_data_simplified(filepath):
         'box_bounds_lines': [], 'box_dims': {},
         'section_headers': {}, 'sections_data_lines': {}
     }
-    header_keywords = ["atoms", "bonds", "angles", "dihedrals", "impropers",
-                       "atom types", "bond types", "angle types", "dihedral types", "improper types"]
-    main_data_sections = ["Masses", "Atoms", "Velocities", "Bonds", "Angles", "Dihedrals", "Impropers"]
-    coeff_section_names = ["Pair Coeffs", "Bond Coeffs", "Angle Coeffs", "Dihedral Coeffs", "Improper Coeffs", "PairIJ Coeffs"]
-    all_known_section_headers = main_data_sections + coeff_section_names
+    main_data_sections = ("Masses", "Atoms", "Velocities", "Bonds", "Angles", "Dihedrals", "Impropers")
 
     current_section_name = None
     lines = []
@@ -333,37 +359,34 @@ def _parse_lammps_data_simplified(filepath):
         words = line.split()
         if not words: continue
 
-        is_processed = False
-        if len(words) > 1 and words[0].isdigit():
-            potential_kw = " ".join(words[1:])
-            if potential_kw in header_keywords:
+        if current_section_name is None:
+            potential_kw, count_val = _lammps_header_count(line)
+            if potential_kw is not None:
                 if potential_kw not in data['header_counts']:
                     data['ordered_header_count_keys'].append(potential_kw)
-                data['header_counts'][potential_kw] = int(words[0])
+                data['header_counts'][potential_kw] = count_val
                 data['header_count_lines_map'][potential_kw] = line
-                current_section_name = None; is_processed = True
-        if is_processed: continue
+                continue
 
-        if len(words) >= 3 and any(val in line for val in ["xlo xhi", "ylo yhi", "zlo zhi"]):
-            try:
-                lo, hi = float(words[0]), float(words[1])
-                if "xlo xhi" in line: data['box_dims']['x'] = [lo, hi]
-                elif "ylo yhi" in line: data['box_dims']['y'] = [lo, hi]
-                elif "zlo zhi" in line: data['box_dims']['z'] = [lo, hi]
-                data['box_bounds_lines'].append(line)
-                current_section_name = None; is_processed = True
-            except ValueError: pass
-        if is_processed: continue
+            if len(words) >= 3 and any(val in line for val in ["xlo xhi", "ylo yhi", "zlo zhi"]):
+                try:
+                    lo, hi = float(words[0]), float(words[1])
+                    if "xlo xhi" in line: data['box_dims']['x'] = [lo, hi]
+                    elif "ylo yhi" in line: data['box_dims']['y'] = [lo, hi]
+                    elif "zlo zhi" in line: data['box_dims']['z'] = [lo, hi]
+                    data['box_bounds_lines'].append(line)
+                    continue
+                except ValueError: pass
 
-        section_header_candidate = line.split('#')[0].strip()
-        if section_header_candidate in all_known_section_headers:
+        section_header_candidate = _lammps_section_name(line)
+        if section_header_candidate:
             current_section_name = section_header_candidate
-            if current_section_name not in coeff_section_names: # Store header and prepare data list
+            if current_section_name in main_data_sections:
                 data['section_headers'][current_section_name] = line
                 data['sections_data_lines'][current_section_name] = []
             continue
 
-        if current_section_name and current_section_name not in coeff_section_names:
+        if current_section_name and current_section_name in main_data_sections:
             data['sections_data_lines'][current_section_name].append(line)
 
     data['atom_style_info'] = None; data['atoms'] = []
@@ -1253,18 +1276,73 @@ def _calculate_region_volumes(box_dims, bridge_thick, active_sides_map):
 # ==============================================================================
 # Main data modification logic
 # ==============================================================================
+def _read_lammps_box_dims_only(filepath):
+    """Read only box bounds from a LAMMPS data header without parsing atom lines."""
+    box_dims = {}
+    with open(filepath, 'r') as f:
+        next(f, None)
+        for line in f:
+            ln = line.strip()
+            if not ln:
+                continue
+            words = ln.split()
+            if len(words) >= 4:
+                if "xlo xhi" in ln:
+                    box_dims['x'] = [float(words[0]), float(words[1])]
+                elif "ylo yhi" in ln:
+                    box_dims['y'] = [float(words[0]), float(words[1])]
+                elif "zlo zhi" in ln:
+                    box_dims['z'] = [float(words[0]), float(words[1])]
+            if _lammps_section_name(ln):
+                break
+    return box_dims
+
+
 def run_anchor_cut_process():
     global fe_min_coords, fe_max_coords # Allow modification of globals
     script_dir = os.getcwd()
     
     # Early LAMMPS validation
-    if (lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round' and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
+    if not _skip_preprocess and (lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round' and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
         from create_lammps_preprocess import validate_lammps
         validate_lammps(lammps_local_command)
         sys.stdout.flush()
     try:
         _domain_log = " [domain {}]".format(domain_index) if domain_index is not None else ""
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
+        _needs_preprocess = bool((lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round')
+        if _bounds_only and (_skip_preprocess or not _needs_preprocess):
+            if _skip_preprocess and _needs_preprocess:
+                from create_lammps_preprocess import _preprocess_result_path
+                box_dims = _read_lammps_box_dims_only(_preprocess_result_path(params, os.path.join(script_dir, output_file)))
+                if not all(k in box_dims for k in ('x', 'y', 'z')):
+                    raise ValueError("Incomplete box dimensions in LAMMPS data.")
+                _hdr_data = {'box_dims': box_dims}
+            else:
+                box_dims = _read_lammps_box_dims_only(input_file)
+                if not all(k in box_dims for k in ('x', 'y', 'z')):
+                    raise ValueError("Incomplete box dimensions in LAMMPS data.")
+                _hdr_data = {'box_dims': box_dims, 'box_bounds_lines': [], 'atoms': []}
+                _apply_md_system_positioning(_hdr_data, md_center_coords, fe_min_coords, fe_max_coords, circular_burrito_radius)
+                if circular_burrito_radius is not None:
+                    if pbc_direction not in [1, 2, 3]:
+                        raise ValueError("pbc_direction must be 1 (x), 2 (y), or 3 (z).")
+                    axes = ['x', 'y', 'z']
+                    pbc_idx = pbc_direction - 1
+                    fe_min_coords[pbc_idx] = None
+                    fe_max_coords[pbc_idx] = None
+                    for axis in [a for a in axes if a != axes[pbc_idx]]:
+                        ax_idx = {'x': 0, 'y': 1, 'z': 2}[axis]
+                        center = (_hdr_data['box_dims'][axis][0] + _hdr_data['box_dims'][axis][1]) / 2.0
+                        fe_min_coords[ax_idx] = center - circular_burrito_radius
+                        fe_max_coords[ax_idx] = center + circular_burrito_radius
+                _round_region_spec(params, _hdr_data['box_dims'], bridge_thickness, tol)
+            bounds_file = output_file + '_bounds.json'
+            with open(bounds_file + '.tmp', 'w') as f:
+                json.dump(_hdr_data['box_dims'], f)
+            os.replace(bounds_file + '.tmp', bounds_file)
+            return
+
         parsed_data = _parse_lammps_data_simplified(input_file)
 
         if not parsed_data['box_dims'] or not all(k in parsed_data['box_dims'] for k in ['x', 'y', 'z']):
@@ -1479,6 +1557,8 @@ def run_anchor_cut_process():
             params['lammps_preprocessing_skipped'] = 'round_md'
 
         if (lammps_minimization or lammps_equilibration) and not _skip_pre:
+            if _cluster_prepare_only and str(lammps_execution_mode).lower() not in ('slurm', 'cluster'):
+                return
             from create_lammps_preprocess import run_lammps_preprocess
 
             print("\n" + "="*50)
@@ -1488,28 +1568,6 @@ def run_anchor_cut_process():
             # Define the path for the _0bounTrunOnly file
             intermediate_path = os.path.join(script_dir, output_file + "_0bounTrunOnly.data")
             
-            # Use abaqus python module to write out intermediate data file
-            intermediate_header_counts = parsed_data['header_counts'].copy()
-            intermediate_header_counts['atoms'] = len(parsed_data['atoms'])
-            intermediate_header_counts['bonds'] = len(parsed_data['bonds'])
-            for spec in interaction_specs[1:]:
-                intermediate_header_counts[spec['key']] = len(parsed_data.get(spec['key'], []))
-
-            intermediate_atom_lines = [" ".join(atom['original_parts']) for atom in sorted(parsed_data['atoms'], key=lambda x: x['id'])]
-            intermediate_bond_lines = [" ".join(map(str, bond)) for bond in sorted(parsed_data['bonds'], key=lambda x: x[0])] if parsed_data['bonds'] else []
-            intermediate_velocity_lines = []
-            if parsed_data.get('velocities'):
-                intermediate_velocity_lines = [
-                    "{} 0 0 0".format(v[0]) if isinstance(v[1], int) else "{} {:.8e} {:.8e} {:.8e}".format(v[0], v[1], v[2], v[3])
-                    for v in sorted(parsed_data['velocities'], key=lambda x: x[0])
-                ]
-
-            _write_modified_lammps_file(intermediate_path, parsed_data,
-                                        intermediate_atom_lines, intermediate_bond_lines,
-                                        intermediate_velocity_lines,
-                                        intermediate_header_counts, None)
-            print("Intermediate .data written to: {}".format(intermediate_path))
-
             # Build params dict for the preprocessing module
             lammps_params = {
                 'lammps_local_command': lammps_local_command,
@@ -1539,12 +1597,39 @@ def run_anchor_cut_process():
                 'lammps_cluster_dir': params.get('lammps_cluster_dir'),
                 'lammps_cluster_srun_cmd': params.get('lammps_cluster_srun_cmd', 'srun'),
                 'lammps_cluster_lammps_cmd': params.get('lammps_cluster_lammps_cmd', 'lmp'),
-                'lammps_cluster_header': params.get('lammps_cluster_header')
+                'lammps_cluster_header': params.get('lammps_cluster_header'),
+                'lammps_cluster_prepare_only': _cluster_prepare_only
             }
 
-            # Run LAMMPS preprocessing
+            # Run LAMMPS preprocessing (or reuse already preprocessed file when resuming Phase 2)
             output_file_base = os.path.join(script_dir, output_file)
-            processed_path = run_lammps_preprocess(lammps_params, intermediate_path, output_file_base)
+            if _skip_preprocess:
+                from create_lammps_preprocess import _preprocess_result_path
+                processed_path = _preprocess_result_path(lammps_params, output_file_base)
+            else:
+                intermediate_header_counts = parsed_data['header_counts'].copy()
+                intermediate_header_counts['atoms'] = len(parsed_data['atoms'])
+                intermediate_header_counts['bonds'] = len(parsed_data['bonds'])
+                for spec in interaction_specs[1:]:
+                    intermediate_header_counts[spec['key']] = len(parsed_data.get(spec['key'], []))
+
+                intermediate_atom_lines = [" ".join(atom['original_parts']) for atom in sorted(parsed_data['atoms'], key=lambda x: x['id'])]
+                intermediate_bond_lines = [" ".join(map(str, bond)) for bond in sorted(parsed_data['bonds'], key=lambda x: x[0])] if parsed_data['bonds'] else []
+                intermediate_velocity_lines = []
+                if parsed_data.get('velocities'):
+                    intermediate_velocity_lines = [
+                        "{} 0 0 0".format(v[0]) if isinstance(v[1], int) else "{} {:.8e} {:.8e} {:.8e}".format(v[0], v[1], v[2], v[3])
+                        for v in sorted(parsed_data['velocities'], key=lambda x: x[0])
+                    ]
+
+                _write_modified_lammps_file(intermediate_path, parsed_data,
+                                            intermediate_atom_lines, intermediate_bond_lines,
+                                            intermediate_velocity_lines,
+                                            intermediate_header_counts, None)
+                print("Intermediate .data written to: {}".format(intermediate_path))
+                processed_path = run_lammps_preprocess(lammps_params, intermediate_path, output_file_base)
+            if _cluster_prepare_only:
+                return
 
             # Re-parse the processed .data file (updated coords + box dims)
             processed_parsed = _parse_lammps_data_simplified(processed_path)
@@ -1562,24 +1647,34 @@ def run_anchor_cut_process():
 
             print("Box dimensions and atom coordinates updated from: {}".format(os.path.basename(processed_path)))
             print("-"*50 + "\n")
+        elif _cluster_prepare_only:
+            return
 
         # Share the final preprocessed bounds before any domain applies cracks.
         group_file = params.get('md_group_file')
         if group_file:
-            bounds_file = output_file + '_bounds.json'
-            with open(bounds_file + '.tmp', 'w') as f:
-                json.dump(parsed_data['box_dims'], f)
-            os.replace(bounds_file + '.tmp', bounds_file)
-            print('Waiting for all MD domain bounds...', flush=True)
-            while not os.path.isfile(group_file):
-                time.sleep(1)
-            with open(group_file, 'r') as f:
-                group_geometry = json.load(f)
+            if not os.path.isfile(group_file):
+                bounds_file = output_file + '_bounds.json'
+                with open(bounds_file + '.tmp', 'w') as f:
+                    json.dump(parsed_data['box_dims'], f)
+                os.replace(bounds_file + '.tmp', bounds_file)
+            if _bounds_only:
+                return
+            if _any_fracture or not _outer_params.get('md_domains'):
+                print('Waiting for all MD domain bounds...', flush=True)
+                while not os.path.isfile(group_file):
+                    time.sleep(1)
+                with open(group_file, 'r') as f:
+                    group_geometry = json.load(f)
+            else:
+                group_geometry = None
+        elif _bounds_only:
+            return
 
         # ==================================================================
         # PHASE 2: Notch/Cut atom removal (uses post-minimization box dims)
         # ==================================================================
-        fracture_domains = group_geometry['md_domains'] if group_file else [params]
+        fracture_domains = group_geometry['md_domains'] if (group_file and group_geometry) else [params]
         any_cut = any(any(c is not None for c in domain.get('cut_width', [None]*3)) for domain in fracture_domains)
         any_notch = any(domain.get('notch_width') is not None for domain in fracture_domains)
         if any_cut or any_notch:
@@ -1743,7 +1838,7 @@ def run_anchor_cut_process():
             original_style_info = parsed_data['atom_style_info']
             style_name = original_style_info['style_name']
             new_style_name = None
-            if 'bond' not in style_name and 'molecular' not in style_name and 'full' not in style_name:
+            if style_name not in ('bond', 'angle', 'molecular', 'full'):
                 if 'charge' in style_name: new_style_name = 'full'
                 else: new_style_name = 'bond'
             
