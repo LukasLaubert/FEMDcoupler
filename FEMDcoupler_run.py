@@ -77,7 +77,7 @@ def execute_fe_worker(json_file):
         needs_lammps_output = do_pre or do_post or do_equil
         waits_externally = exec_mode in ('slurm', 'cluster', 'manual')
 
-        if not params.get('md_domains') and needs_lammps_output and waits_externally and str(params.get('md_region_shape', 'box')).lower() != 'round':
+        if not params.get('md_domains') and needs_lammps_output and waits_externally:
             output_file_base = os.path.abspath(params.get('output_file', ''))
             if do_post:
                 target_data_path = output_file_base + "_3bounTrunPostMin.data"
@@ -323,8 +323,10 @@ def run_md_domains(json_file):
                     time.sleep(1)
                 _finalize_cluster_submit(cluster_dir, jobs)
             while not all(os.path.isfile(path) for path in bounds_files):
-                if any(worker.poll() is not None for worker in workers):
-                    raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
+                for _w, _bp in zip(workers, bounds_files):
+                    _rc = _w.poll()
+                    if _rc is not None and (_rc != 0 or not os.path.isfile(_bp)):
+                        raise RuntimeError('An MD domain worker stopped before reporting its bounds.')
                 time.sleep(1)
             _finish_bounds_barrier(bounds_files, group_file, params['md_domains'])
             while any(worker.poll() is None for worker in workers):
@@ -624,11 +626,6 @@ def _validate_round_md(params_dict):
     asc = params_dict.get('anchor_symmetric_correction', False)
     if asc is True or (asc not in (False, None, 0) and (isinstance(asc, bool) or not isinstance(asc, int) or asc < 0)):
         raise ValueError("anchor_symmetric_correction=True is only defined for box MD regions; for md_region_shape = 'round' set a non-negative integer patch count or False/0/None.")
-    if params_dict.get('lammps_minimization') or params_dict.get('lammps_equilibration'):
-        print("WARNING: md_region_shape = 'round' skips LAMMPS preprocessing (minimization/equilibration not supported yet for round MD regions).")
-        params_dict['lammps_minimization'] = False
-        params_dict['lammps_equilibration'] = False
-        params_dict['lammps_preprocessing_skipped'] = 'round_md'
     if not params_dict.get('fe_model_file') and params_dict.get('circular_burrito_radius') is None:
         umin = [None if v is False else v for v in params_dict.get('fe_min_coords', [None, None, None])]
         umax = [None if v is False else v for v in params_dict.get('fe_max_coords', [None, None, None])]

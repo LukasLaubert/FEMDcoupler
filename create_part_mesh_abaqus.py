@@ -473,7 +473,7 @@ do_equil = bool(params.get('lammps_equilibration', False))
 
 if params.get('md_domain_bounds'):
     lammps_file = None
-elif (do_pre or do_post or do_equil) and str(params.get('md_region_shape', 'box')).lower() != 'round':
+elif do_pre or do_post or do_equil:
     # Determine the expected processed file path
     output_file_base = output_file
     

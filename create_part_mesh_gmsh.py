@@ -136,7 +136,7 @@ else:
     do_post = min_param in ('post', 'dual')
     do_equil = bool(params.get('lammps_equilibration', False))
 
-    if (do_pre or do_post or do_equil) and str(params.get('md_region_shape', 'box')).lower() != 'round':
+    if do_pre or do_post or do_equil:
         target_data = output_file + ("_3bounTrunPostMin.data" if do_post else "_2bounTrunEquil.data" if do_equil else "_1bounTrunPreMin.data")
         print("Waiting for preprocessed MD system results...")
         wait_start = time.time()

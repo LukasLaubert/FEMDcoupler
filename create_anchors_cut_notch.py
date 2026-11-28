@@ -1303,14 +1303,14 @@ def run_anchor_cut_process():
     script_dir = os.getcwd()
     
     # Early LAMMPS validation
-    if not _skip_preprocess and (lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round' and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
+    if not _skip_preprocess and (lammps_minimization or lammps_equilibration) and params.get('lammps_execution_mode', 'local').lower() != 'slurm':
         from create_lammps_preprocess import validate_lammps
         validate_lammps(lammps_local_command)
         sys.stdout.flush()
     try:
         _domain_log = " [domain {}]".format(domain_index) if domain_index is not None else ""
         input_file, _ = find_lammps_data_file(script_dir, lammps_file)
-        _needs_preprocess = bool((lammps_minimization or lammps_equilibration) and str(params.get('md_region_shape', 'box')).lower() != 'round')
+        _needs_preprocess = bool(lammps_minimization or lammps_equilibration)
         if _bounds_only and (_skip_preprocess or not _needs_preprocess):
             if _skip_preprocess and _needs_preprocess:
                 from create_lammps_preprocess import _preprocess_result_path
@@ -1551,12 +1551,7 @@ def run_anchor_cut_process():
         # ==================================================================
         # LAMMPS PREPROCESSING (optional energy minimization and/or equilibration)
         # ==================================================================
-        _skip_pre = bool((lammps_minimization or lammps_equilibration) and md_round_spec is not None)
-        if _skip_pre:
-            print("WARNING: LAMMPS preprocessing is skipped for md_region_shape = 'round' (not supported yet).")
-            params['lammps_preprocessing_skipped'] = 'round_md'
-
-        if (lammps_minimization or lammps_equilibration) and not _skip_pre:
+        if lammps_minimization or lammps_equilibration:
             if _cluster_prepare_only and str(lammps_execution_mode).lower() not in ('slurm', 'cluster'):
                 return
             from create_lammps_preprocess import run_lammps_preprocess
@@ -1594,6 +1589,8 @@ def run_anchor_cut_process():
                 'fe_min_coords': fe_min_coords,
                 'fe_max_coords': fe_max_coords,
                 'bridge_thickness': bridge_thickness,
+                'md_region_shape': params.get('md_region_shape', 'box'),
+                'md_round_spec': md_round_spec,
                 'lammps_cluster_dir': params.get('lammps_cluster_dir'),
                 'lammps_cluster_srun_cmd': params.get('lammps_cluster_srun_cmd', 'srun'),
                 'lammps_cluster_lammps_cmd': params.get('lammps_cluster_lammps_cmd', 'lmp'),
@@ -1641,6 +1638,17 @@ def run_anchor_cut_process():
             parsed_data['atom_style_info'] = processed_parsed['atom_style_info']
             # Header counts for atoms might change if we added/removed, but here it matches the intermediate
             parsed_data['header_counts']['atoms'] = processed_parsed['header_counts'].get('atoms', len(parsed_data['atoms']))
+            # Sync topology and velocities in case stray atoms were removed inside LAMMPS
+            for spec in interaction_specs:
+                _k = spec['key']
+                if _k in processed_parsed['section_headers']:
+                    parsed_data[_k] = processed_parsed[_k]
+                    parsed_data['header_counts'][_k] = processed_parsed['header_counts'].get(_k, len(parsed_data[_k]))
+            if 'Velocities' in processed_parsed['section_headers']:
+                parsed_data['velocities'] = processed_parsed['velocities']
+            if md_round_spec is not None:
+                md_round_spec = _round_region_spec(params, parsed_data['box_dims'], bridge_thickness, tol)
+                _refresh_box_bounds_lines(parsed_data)
 
             overall_md_bounds = _calculate_overall_md_bounds(
                 parsed_data['box_dims'], fe_min_coords, fe_max_coords, tol)
