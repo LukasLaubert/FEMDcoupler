@@ -19,3 +19,6 @@ __pycache__/
 *.inp
 *.msh
 *.data
+
+# Generated changelog (built by the release workflow)
+/CHANGELOG.md

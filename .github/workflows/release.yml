@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Generate full changelog
+        run: python .github/scripts/create_changelog.py CHANGELOG.md
+
+      - name: Extract release notes for this tag
+        run: python .github/scripts/create_changelog.py --tag "$TAG" > "$RUNNER_TEMP/notes.md"
+
+      - name: Update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "$TAG" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$TAG" CHANGELOG.md --clobber
