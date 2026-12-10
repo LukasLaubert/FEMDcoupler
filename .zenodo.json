@@ -1,9 +1,8 @@
 {
   "upload_type": "software",
-  "title": "FEMDcoupler for preparing models for FE-MD coupling",
+  "title": "FEMDcoupler for preparing models for FE–MD coupling",
   "license": "MIT",
   "access_right": "open",
-  "publication_date": "2026-12-05",
   "creators": [
     {
       "name": "Laubert, Lukas",
@@ -13,6 +12,12 @@
     }
   ],
   "contributors": [
+    {
+      "name": "Vassaux, Maxime",
+      "type": "Researcher",
+      "affiliation": "Institut de Physique de Rennes",
+      "orcid": "0000-0003-2975-0625"
+    },
     {
       "name": "Pfaller, Sebastian",
       "type": "Supervisor",

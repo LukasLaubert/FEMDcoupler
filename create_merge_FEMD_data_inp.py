@@ -940,7 +940,6 @@ def run_femd_merger():
                 with open(group_file, 'r') as gf:
                     geometry = json.load(gf)
                 params['md_domain_bounds'] = geometry.get('md_domain_bounds', [])
-                params['md_fracture_domains'] = geometry.get('md_domains', [])
             data_paths = [output_base + '{}.data'.format(i) for i in range(1, len(domains)+1)] if domains else [output_base + '.data']
             datafile_path = data_paths[0]
             inpfile_path = output_base + '.inp'
@@ -1099,7 +1098,6 @@ def run_femd_merger():
             with open(config_path, 'r') as cf:
                 final_config = json.load(cf)
             final_config['md_domain_bounds'] = params['md_domain_bounds']
-            final_config['md_fracture_domains'] = params.get('md_fracture_domains') or params.get('md_domains', [])
             _write_json_atomic(config_path, final_config)
             if os.path.exists(group_file):
                 try: os.remove(group_file)

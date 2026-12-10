@@ -7,7 +7,7 @@
   },
   {
     "type": "line",
-    "name": "SYMMETRY_EDGE",
+    "name": "AN_EDGE",
     "boundary": "BOUN_zlo",
     "perpendicular_to": "x",
     "coord": 25.0

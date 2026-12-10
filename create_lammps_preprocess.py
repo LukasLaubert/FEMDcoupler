@@ -13,6 +13,7 @@ intermediate .data files for debugging and archival.
 
 import math
 import os
+import random
 import subprocess
 import sys
 import shutil
@@ -66,19 +67,19 @@ def _default_wall_dt_temp(units):
 
 
 def _dipole_clearance_radius(units):
-    """Return clearance radius around reflected anion site matching unit length scale"""
+    """Return clearance radius around reflected/moved anion site matching unit length scale"""
     unit_key = str(units or "lj").strip().lower()
     radii = {
         "lj":       0.8,
-        "real":     1.5,
-        "metal":    1.5,
-        "si":       1.5e-10,
-        "cgs":      1.5e-8,
-        "electron": 1.5e-10 / 5.29177210e-11,
-        "micro":    1.5e-4,
-        "nano":     0.15,
+        "real":     1.2,
+        "metal":    1.2,
+        "si":       1.2e-10,
+        "cgs":      1.2e-8,
+        "electron": 1.2e-10 / 5.29177210e-11,
+        "micro":    1.2e-4,
+        "nano":     0.12,
     }
-    return radii.get(unit_key, 1.5)
+    return radii.get(unit_key, 1.2)
 
 
 # ==============================================================================
@@ -139,11 +140,7 @@ def validate_lammps(lammps_command):
                 )
             )
     except FileNotFoundError:
-        raise RuntimeError(
-            "LAMMPS command '{}' not found. Please check the path or install LAMMPS.".format(
-                lammps_command
-            )
-        )
+        raise RuntimeError("LAMMPS command '{}' not found. Install LAMMPS, update 'lammps_local_command' (or set 'lammps_execution_mode = \"slurm\"'), or disable preprocessing via 'lammps_minimization = False' and 'lammps_equilibration = False'.".format(lammps_command)) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(
             "LAMMPS command '{}' timed out during validation.".format(lammps_command)
@@ -483,91 +480,73 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
             lines.append("variable loop_target_id_inc_{d} equal \"round(c_lmp_{d}max[1])\"".format(d=d))
             lines.append("variable lmp_q_step_{d}  equal abs(c_lmp_q_min)".format(d=d))
             lines.append("variable current_dipole_{d} equal c_lmp_sys_dipole[{col}]".format(d=d, col=col))
+            lines.append("variable loop_n_anions_{d} equal \"count(anions)\"".format(d=d))
             if is_round:
                 c_val = round_center[i]
                 lines.append("variable lmp_limit_{d}   equal \"0.6 * v_lmp_q_step_{d} * {diam:.15g}\"".format(d=d, diam=2.0 * round_radius))
-                lines.append("variable loop_n_anions_{d} equal \"count(anions)\"".format(d=d))
                 lines.append("variable loop_pos_dec_{d}  equal \"c_lmp_{d}min[2]\"".format(d=d))
                 lines.append("variable loop_pos_inc_{d}  equal \"c_lmp_{d}max[2]\"".format(d=d))
                 lines.append("variable loop_shift_dec_{d} equal \"2.0 * ({c:.15g} - c_lmp_{d}min[2])\"".format(d=d, c=c_val))
                 lines.append("variable loop_shift_inc_{d} equal \"2.0 * ({c:.15g} - c_lmp_{d}max[2])\"".format(d=d, c=c_val))
-                lines.append("label loop_{d}".format(d=d))
-                lines.append("if \"${{loop_n_anions_{d}}} <= 0\" then \"jump SELF end_loop_{d}\"".format(d=d))
-                lines.append("print \"Checking {D}-Dipole: ${{current_dipole_{d}}} (limit: +/-${{lmp_limit_{d}}})\"".format(D=d.upper(), d=d))
-                lines.append("if \"${{current_dipole_{d}}} > ${{lmp_limit_{d}}} && ${{loop_pos_dec_{d}}} < {c:.15g}\" then \"jump SELF move_dec_{d}\"".format(d=d, c=c_val))
-                lines.append("if \"${{current_dipole_{d}}} < -${{lmp_limit_{d}}} && ${{loop_pos_inc_{d}}} > {c:.15g}\" then \"jump SELF move_inc_{d}\"".format(d=d, c=c_val))
-                lines.append("jump SELF end_loop_{d}".format(d=d))
-
-                # Reflect extreme anion across center coordinate with pre-move overlap skip
-                r_clear = _dipole_clearance_radius(units)
-                displace_vec = ["0.0", "0.0", "0.0"]
-                displace_vec[i] = "${{d{0}_delta}}".format(d)
-                chk_coords = [
-                    "$(v_d{0}_pos_before+v_d{0}_delta)".format(d) if k == i else "$(bound(to_move,{0}min))".format(dir_labels[k])
-                    for k in range(3)
-                ]
-                for move_kind, count_kind, ext_kind, arrow_lbl in (
-                    ("dec", "dec", "min", "lo/hi reflect"),
-                    ("inc", "inc", "max", "hi/lo reflect"),
-                ):
-                    lines.append("label move_{mk}_{d}".format(mk=move_kind, d=d))
-                    lines.append("variable d{0}_move_id equal ${{loop_target_id_{1}_{0}}}".format(d, move_kind))
-                    lines.append("group to_move id ${{d{0}_move_id}}".format(d))
-                    lines.append("variable d{0}_pos_before equal c_lmp_{0}{1}[2]".format(d, ext_kind))
-                    lines.append("variable d{0}_delta equal ${{loop_shift_{1}_{0}}}".format(d, move_kind))
-                    lines.append("region r_chk sphere {cx} {cy} {cz} {rc:.10g} units box".format(
-                        cx=chk_coords[0], cy=chk_coords[1], cz=chk_coords[2], rc=r_clear))
-                    lines.append("variable n_chk equal $(count(all,r_chk))")
-                    lines.append("region r_chk delete")
-                    lines.append("if \"${n_chk} > 0\" then &")
-                    lines.append("  \"print 'Skipped reflected anion (ID: ${{d{0}_move_id}}): target occupied'\" &".format(d))
-                    lines.append("  \"group anions subtract anions to_move\" &")
-                    lines.append("  \"group to_move clear\" &")
-                    lines.append("  \"run 0 post no\" &")
-                    lines.append("  \"jump SELF loop_{0}\"".format(d))
-                    lines.append("displace_atoms to_move move {0}".format(" ".join(displace_vec)))
-                    lines.append("variable d{0}_pos_after equal v_d{0}_pos_before+v_d{0}_delta".format(d))
-                    lines.append("variable count_{1}_{0} equal $(v_count_{1}_{0}+1)".format(d, count_kind))
-                    lines.append("print 'Reflected anion (ID: ${{d{d}_move_id}}) across {d}-center ({lbl}, {D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'".format(
-                        D=d.upper(), d=d, lbl=arrow_lbl))
-                    lines.append("group anions subtract anions to_move")
-                    lines.append("group to_move clear")
-                    lines.append("run 0 post no")
-                    lines.append("jump SELF loop_{0}".format(d))
-
-                lines.append("label end_loop_{d}".format(d=d))
+                cond_dec = " && ${{loop_pos_dec_{d}}} < {c:.15g}".format(d=d, c=c_val)
+                cond_inc = " && ${{loop_pos_inc_{d}}} > {c:.15g}".format(d=d, c=c_val)
             else:
                 lines.append("variable lmp_limit_{d}   equal \"0.6 * v_lmp_q_step_{d} * v_{d}_init\"".format(d=d))
-                lines.append("label loop_{d}".format(d=d))
-                lines.append("print \"Checking {D}-Dipole: ${{current_dipole_{d}}} (limit: +/-${{lmp_limit_{d}}})\"".format(D=d.upper(), d=d))
-                # Case A: Dipole too positive -> Decrease by moving an anion from lo to hi
-                lines.append("if \"${{current_dipole_{d}}} > ${{lmp_limit_{d}}}\" then &".format(d=d))
-                lines.append("  \"group to_move id ${{loop_target_id_dec_{0}}}\" &".format(d))
-                lines.append("  \"variable d{0}_pos_before equal c_lmp_{0}min[2]\" &".format(d))
-                displace_vec = ["0.0", "0.0", "0.0"]
-                displace_vec[i] = "${{{0}_init}}".format(d)
-                lines.append("  \"displace_atoms to_move move {0}\" &".format(" ".join(displace_vec)))
-                lines.append("  \"run 0 post no\" &")
-                lines.append("  \"variable d{0}_pos_after equal v_d{0}_pos_before+${{{0}_init}}\" &".format(d))
-                lines.append("  \"variable count_dec_{0} equal $(v_count_dec_{0}+1)\" &".format(d))
-                lines.append("  \"print 'Moved anion (ID: ${{loop_target_id_dec_{d}}}) from {d}lo to {d}hi ({D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'\" &".format(D=d.upper(), d=d))
-                lines.append("  \"group anions subtract anions to_move\" &")  # exclude moved atom from future picks
+                lines.append("variable loop_shift_dec_{d} equal \"v_{d}_init\"".format(d=d))
+                lines.append("variable loop_shift_inc_{d} equal \"-v_{d}_init\"".format(d=d))
+                cond_dec = ""
+                cond_inc = ""
+
+            lines.append("label loop_{d}".format(d=d))
+            lines.append("if \"${{loop_n_anions_{d}}} <= 0\" then \"jump SELF end_loop_{d}\"".format(d=d))
+            lines.append("print \"Checking {D}-Dipole: ${{current_dipole_{d}}} (limit: +/-${{lmp_limit_{d}}})\"".format(D=d.upper(), d=d))
+            lines.append("if \"${{current_dipole_{d}}} > ${{lmp_limit_{d}}}{cond}\" then \"jump SELF move_dec_{d}\"".format(d=d, cond=cond_dec))
+            lines.append("if \"${{current_dipole_{d}}} < -${{lmp_limit_{d}}}{cond}\" then \"jump SELF move_inc_{d}\"".format(d=d, cond=cond_inc))
+            lines.append("jump SELF end_loop_{d}".format(d=d))
+
+            # Shift/reflect extreme anion across domain with pre-move overlap skip
+            r_clear = _dipole_clearance_radius(units)
+            displace_vec = ["0.0", "0.0", "0.0"]
+            displace_vec[i] = "${{d{0}_delta}}".format(d)
+            chk_coords = [
+                "$(v_d{0}_pos_before+v_d{0}_delta)".format(d) if k == i else "$(bound(to_move,{0}min))".format(dir_labels[k])
+                for k in range(3)
+            ]
+            skip_word = "reflected" if is_round else "moved"
+            for move_kind, ext_kind, arrow_lbl, box_from, box_to in (
+                ("dec", "min", "lo/hi reflect", "{0}lo".format(d), "{0}hi".format(d)),
+                ("inc", "max", "hi/lo reflect", "{0}hi".format(d), "{0}lo".format(d)),
+            ):
+                lines.append("label move_{mk}_{d}".format(mk=move_kind, d=d))
+                lines.append("variable d{0}_move_id equal ${{loop_target_id_{1}_{0}}}".format(d, move_kind))
+                lines.append("group to_move id ${{d{0}_move_id}}".format(d))
+                lines.append("variable d{0}_pos_before equal c_lmp_{0}{1}[2]".format(d, ext_kind))
+                lines.append("variable d{0}_delta equal ${{loop_shift_{1}_{0}}}".format(d, move_kind))
+                lines.append("region r_chk sphere {cx} {cy} {cz} {rc:.10g} units box".format(
+                    cx=chk_coords[0], cy=chk_coords[1], cz=chk_coords[2], rc=r_clear))
+                lines.append("variable n_chk equal $(count(all,r_chk))")
+                lines.append("region r_chk delete")
+                lines.append("if \"${n_chk} > 0\" then &")
+                lines.append("  \"print 'Skipped {sw} anion (ID: ${{d{0}_move_id}}): target occupied'\" &".format(d, sw=skip_word))
+                lines.append("  \"group anions subtract anions to_move\" &")
                 lines.append("  \"group to_move clear\" &")
-                lines.append("  \"jump SELF loop_{0}\"".format(d))
-                # Case B: Dipole too negative -> Increase by moving an anion from hi to lo
-                lines.append("if \"${{current_dipole_{d}}} < -${{lmp_limit_{d}}}\" then &".format(d=d))
-                lines.append("  \"group to_move id ${{loop_target_id_inc_{0}}}\" &".format(d))
-                lines.append("  \"variable d{0}_pos_before equal c_lmp_{0}max[2]\" &".format(d))
-                displace_vec_neg = ["0.0", "0.0", "0.0"]
-                displace_vec_neg[i] = "-${{{0}_init}}".format(d)
-                lines.append("  \"displace_atoms to_move move {0}\" &".format(" ".join(displace_vec_neg)))
                 lines.append("  \"run 0 post no\" &")
-                lines.append("  \"variable d{0}_pos_after equal v_d{0}_pos_before-${{{0}_init}}\" &".format(d))
-                lines.append("  \"variable count_inc_{0} equal $(v_count_inc_{0}+1)\" &".format(d))
-                lines.append("  \"print 'Moved anion (ID: ${{loop_target_id_inc_{d}}}) from {d}hi to {d}lo ({D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'\" &".format(D=d.upper(), d=d))
-                lines.append("  \"group anions subtract anions to_move\" &")  # exclude moved atom from future picks
-                lines.append("  \"group to_move clear\" &")
                 lines.append("  \"jump SELF loop_{0}\"".format(d))
+                lines.append("displace_atoms to_move move {0}".format(" ".join(displace_vec)))
+                lines.append("variable d{0}_pos_after equal v_d{0}_pos_before+v_d{0}_delta".format(d))
+                lines.append("variable count_{1}_{0} equal $(v_count_{1}_{0}+1)".format(d, move_kind))
+                if is_round:
+                    lines.append("print 'Reflected anion (ID: ${{d{d}_move_id}}) across {d}-center ({lbl}, {D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'".format(
+                        D=d.upper(), d=d, lbl=arrow_lbl))
+                else:
+                    lines.append("print 'Moved anion (ID: ${{d{d}_move_id}}) from {bf} to {bt} ({D}: ${{d{d}_pos_before}} -> ${{d{d}_pos_after}})'".format(
+                        D=d.upper(), d=d, bf=box_from, bt=box_to))
+                lines.append("group anions subtract anions to_move")
+                lines.append("group to_move clear")
+                lines.append("run 0 post no")
+                lines.append("jump SELF loop_{0}".format(d))
+
+            lines.append("label end_loop_{d}".format(d=d))
 
             lines.append("print \"Dipole Moment Neutralization in {D} finished: ${{count_inc_{d}}} atoms moved to lo, ${{count_dec_{d}}} atoms moved to hi.\"".format(D=d.upper(), d=d))
 
@@ -892,14 +871,18 @@ def _generate_lammps_script(params, intermediate_data_path, output_file_base):
         has_freeze_equil = setup_freeze_interior(equil_mobile_thickness, "equil")
         
         # Setup velocity and integration
+        raw_seed = params.get('random_seed')
+        if raw_seed is not None and (isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed <= 0):
+            raise ValueError("random_seed must be a positive integer or None, got {!r}.".format(raw_seed))
+        vel_seed = raw_seed if raw_seed is not None else (params.get('_resolved_random_seed') or random.SystemRandom().randint(1, 900000000))
         lines.append("reset_timestep 0")
         lines.append("timestep {}".format(equil_dt))
         
         if has_freeze_equil:
-            lines.append("velocity g_surf_equil_all create {T} 87287 dist gaussian loop geom rot yes".format(T=equil_temp))
+            lines.append("velocity g_surf_equil_all create {T} {S} dist gaussian loop geom rot yes".format(T=equil_temp, S=vel_seed))
             lines.append("fix f_nvt g_surf_equil_all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
         else:
-            lines.append("velocity all create {T} 87287 dist gaussian loop geom rot yes".format(T=equil_temp))
+            lines.append("velocity all create {T} {S} dist gaussian loop geom rot yes".format(T=equil_temp, S=vel_seed))
             lines.append("fix f_nvt all nvt temp {T} {T} {D}".format(T=equil_temp, D=(equil_damp * equil_dt)))
             if is_round:
                 if round_kind == 'sphere':
@@ -1000,7 +983,7 @@ _PREPROCESS_CACHE_FIELDS = (
     "lammps_equil_thickness", "lammps_pressure_target", "lammps_fixed_boun_extension",
     "lammps_export_fixed_boundary", "lammps_neutralize_dipole", "lammps_kill_stray_distance",
     "fe_min_coords", "fe_max_coords", "bridge_thickness",
-    "md_region_shape", "md_round_spec",
+    "md_region_shape", "md_round_spec", "random_seed",
 )
 
 _CACHE_STALE = float(os.environ.get("FEMDCOUPLER_PREPROCESS_CACHE_STALE", 6 * 3600))

@@ -107,7 +107,6 @@ if params.get('md_domains') and not params.get('md_domain_bounds'):
         with open(group_file, 'r') as gf:
             geom = json.load(gf)
         params['md_domain_bounds'] = geom.get('md_domain_bounds', [])
-        params['md_fracture_domains'] = geom.get('md_domains', [])
     else:
         raise RuntimeError('Multi-domain meshing requires domain bounds. Run via FEMDcoupler_run.py or provide md_domain_bounds.')
 
@@ -283,7 +282,7 @@ def _item_sample_points(part_obj, item, is_2d, dropped_center):
 
 def _domain_shapes(params, count):
     """Per-domain md_region_shape (per-domain override wins over the global value)."""
-    doms = params.get('md_fracture_domains') or params.get('md_domains') or []
+    doms = params.get('md_domains') or []
     global_shape = str(params.get('md_region_shape', 'box')).lower()
     shapes = []
     for index in range(count):
@@ -678,7 +677,7 @@ def calculate_dimensions(lammps_original_box_bounds, domain_min_user, domain_max
     is_cut_active = any(ct is not None for ct in in_cut_width)
     is_notch_active = in_notch_width is not None
 
-    fracture_domains = params.get('md_fracture_domains') or ([params] if (is_cut_active or is_notch_active) else [])
+    fracture_domains = params.get('md_domains') or ([params] if (is_cut_active or is_notch_active) else [])
     for dom_idx, f_domain in enumerate(fracture_domains):
         f_cut_w = f_domain.get('cut_width')
         f_cut_s = f_domain.get('cut_shift')
@@ -1042,7 +1041,7 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
 
                 # CUT and NOTCH (only if rectangular 2D - no circular burrito)
                 if circular_burrito_radius is None:
-                    fracture_domains = params.get('md_fracture_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
+                    fracture_domains = params.get('md_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
                     axes_3d = ['x', 'y', 'z']
                     _seen_2d = set()
                     for dom_idx, f_domain in enumerate(fracture_domains):
@@ -1299,7 +1298,7 @@ def create_partitioned_part(model_obj, part_name_str, overall_bounds_dict, physi
             
             # CUT and NOTCH (only if rectangular)
             if circular_burrito_radius is None:
-                fracture_domains = params.get('md_fracture_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
+                fracture_domains = params.get('md_domains') or ([params] if (cut_width is not None or notch_width is not None) else [])
                 _seen_3d = set()
                 for dom_idx, f_domain in enumerate(fracture_domains):
                     f_cut_w = f_domain.get('cut_width')
@@ -1512,7 +1511,7 @@ def create_part_geometry_sets(part_obj, md_iface_bounds, physical_partition_coor
         ax_chars = ['x', 'y', 'z']
         dropped_center = (lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'lo'] + lammps_original_box_bounds_for_sets[ax_chars[dropped_axis]+'hi']) / 2.0
 
-    fracture_domains = params.get('md_fracture_domains') or ([params] if (is_cut_globally_active or is_notch_globally_active) else [])
+    fracture_domains = params.get('md_domains') or ([params] if (is_cut_globally_active or is_notch_globally_active) else [])
     def _pt_in_any_void(px, py, pz):
         for dom_idx, f_domain in enumerate(fracture_domains):
             f_cut_w = f_domain.get('cut_width')

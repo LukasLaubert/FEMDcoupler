@@ -15,6 +15,7 @@ class ParamConfig:
     extra_setup_folder = True              # if True, moves logs, setup files, & preview/FE-MD-merged files to a separate folder "<output_file>.setup" after the coupling process
     merged_visualization_types = "joint"   # atom types in the merged preview file: "unique" keeps every domain's types separate, "anchor_unique" shares identical types across domains but keeps anchor types per domain, "joint" shares matching original types and matching generated retypes across domains without merging generated retypes into original types
     mesher = "gmsh"                        # meshing backend: "gmsh" (Gmsh/OpenCASCADE), "abaqus_gui" (Abaqus CAE with GUI), or "abaqus_nogui" (Abaqus CAE headless)
+    random_seed = None                     # positive integer seed for reproducible random processes (anchor placement/pruning and LAMMPS velocity initialization); None picks a random seed
 
     # --- FE GEOMETRY PARAMETERS ---
     fe_dimensionality = "auto"          # "auto" (detect: planar input -> 2D, else 3D), "2d" or "3d" as override; in 2D mode, the axis with None/False bounds (rectangular), pbc_direction (burrito) or zero model thickness (file) is dropped and a 2D planar part is generated
@@ -48,7 +49,7 @@ class ParamConfig:
     
     dPBC_correction = True       # if True, postprocesses the mesh outside of Abaqus to guarantee that periodic Dirichlet boundary conditions can be imposed seamlessly; overwrites output .inp file from Abaqus
 
-    # --- MD PARAMETERS ---
+    # --- MD PARAMETERS ---                # for multiple MD domains/setups, each parameter below can also be a list, e.g. ["box", "round", ...], [1, 4, 3, ...], or [[80, 0, 0], [-80, 0, 0], ...]
     md_center_coords = [None, None, None]  # [x, y, z] positioning of MD system: None (keep original), "fe_center" (center MD according to FE boundaries or 0 if FE is None/unbounded), or a number (sets MD center coordinate to this value)
     md_region_shape = "box"                # "box" (rectangular MD region, original behaviour) or "round" (largest circle/sphere inscribed in the atom extents: sphere when the FE wraps all directions, cylinder when exactly one direction is open/PBC, sandwich -> error; 2D builds the cylinder around the dropped axis); needs fe_element_shape "tet"/"tri"
     dpd_thickness = 15                     # all particles reaching from MD border up to this thickness in each nonperiodic boundary direction are converted to seperate types; set to 0 or None for disabling DPD conversion

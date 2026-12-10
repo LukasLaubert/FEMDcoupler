@@ -6,6 +6,23 @@ import subprocess
 import time
 import shutil
 import importlib.util
+import shlex
+import tempfile
+import traceback
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _pause_on_console_error(prompt="Press Enter to close this window..."):
+    """Pause only when stdin is an interactive TTY."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            if sys.version_info[0] < 3:
+                raw_input(prompt)
+            else:
+                input(prompt)
+        except Exception:
+            pass
 
 def _write_json_atomic(path, data):
     """Write JSON through a sibling temp file so readers never see a partial file."""
@@ -54,8 +71,8 @@ def execute_fe_worker(json_file):
     try:
         # Resolve config and scripts to absolute paths for directory-agnostic execution
         json_abs = os.path.abspath(json_file)
-        abaqus_script_abs = os.path.abspath("create_part_mesh_abaqus.py")
-        gmsh_script_abs = os.path.abspath("create_part_mesh_gmsh.py")
+        abaqus_script_abs = os.path.join(SCRIPT_DIR, "create_part_mesh_abaqus.py")
+        gmsh_script_abs = os.path.join(SCRIPT_DIR, "create_part_mesh_gmsh.py")
         output_dir = os.path.dirname(os.path.abspath(params.get('output_file', '')))
 
         # --- Wait for LAMMPS preprocessing output before starting FE mesher ---
@@ -143,11 +160,11 @@ def execute_fe_worker(json_file):
                 fe_print("\n[FE] Skipping periodicity adjustment (not applicable for circular burrito geometry).")
             else:
                 fe_print("\n[FE] Adjusting periodicity...")
-                r2 = subprocess.call([sys.executable, "create_periodicity_mesh.py", json_file])
+                r2 = subprocess.call([sys.executable, os.path.join(SCRIPT_DIR, "create_periodicity_mesh.py"), json_file])
                 if r2 != 0: raise RuntimeError("Periodicity adjustment failed with code {}.".format(r2))
 
         fe_print("\n[FE] Merging FE/MD system...")
-        r3 = subprocess.call([sys.executable, "create_merge_FEMD_data_inp.py", json_file])
+        r3 = subprocess.call([sys.executable, os.path.join(SCRIPT_DIR, "create_merge_FEMD_data_inp.py"), json_file])
         if r3 != 0: raise RuntimeError("Merging failed with code {}.".format(r3))
         
         fe_print("\n[FE] All jobs finished successfully for this configuration.")
@@ -155,13 +172,7 @@ def execute_fe_worker(json_file):
         fe_print("\n" + "!"*70)
         fe_print("  [FE] ERROR: {}".format(e))
         fe_print("!"*70 + "\n")
-        try:
-            if sys.version_info[0] < 3:
-                raw_input("Press Enter to close this window...")
-            else:
-                input("Press Enter to close this window...")
-        except:
-            pass
+        _pause_on_console_error()
         sys.exit(1)
 
 def _run_bounded_worker_pool(cmds, max_parallel, err_label):
@@ -291,7 +302,7 @@ def run_md_domains(json_file):
             except OSError: pass
     workers, jobs, job_indices = [], [], set()
     job_wait_targets = []
-    script = os.path.abspath('create_anchors_cut_notch.py')
+    script = os.path.join(SCRIPT_DIR, 'create_anchors_cut_notch.py')
     for index, domain in enumerate(params['md_domains'], 1):
         mode = str(domain.get('lammps_execution_mode', 'local')).lower()
         needs_preprocessing = bool(domain.get('lammps_minimization') or domain.get('lammps_equilibration'))
@@ -314,7 +325,7 @@ def run_md_domains(json_file):
 
     if n_domains <= max_parallel:
         for index in range(1, n_domains + 1):
-            workers.append(subprocess.Popen([sys.executable, script, json_file, str(index)]))
+            workers.append(subprocess.Popen([sys.executable, script, json_file, str(index)], stdin=subprocess.DEVNULL))
         try:
             if jobs:
                 while not all(os.path.isfile(os.path.join(cluster_dir, sub, '.ready')) for sub, _, _ in jobs):
@@ -376,44 +387,102 @@ def run_md_domains(json_file):
         raise
 
 
+def _has_macos_gui():
+    """Returns True when running locally on macOS with Terminal launcher available."""
+    return (
+        sys.platform == 'darwin'
+        and not (os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
+        and shutil.which('open') is not None
+    )
+
+
 def find_linux_terminal():
-    """Detects available graphical terminal emulator on POSIX systems if a display is present."""
+    """Detects available graphical terminal emulator on Linux/BSD systems if a display is present."""
+    if os.name == 'nt' or sys.platform == 'darwin':
+        return None
     has_display = bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
     if not has_display:
         return None
-    for term in ['x-terminal-emulator', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm', 'mate-terminal', 'alacritty', 'kitty']:
+    for term in [
+        'x-terminal-emulator', 'gnome-terminal', 'kgx', 'ptyxis', 'konsole',
+        'xfce4-terminal', 'xterm', 'mate-terminal', 'alacritty', 'kitty',
+        'foot', 'wezterm'
+    ]:
         if shutil.which(term):
             return term
     return None
 
+
+def _spawn_macos_terminal(title, script_args):
+    """Launches a worker command in a new macOS Terminal.app window via a self-deleting .command file."""
+    cmd_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w', prefix='femdcoupler_', suffix='.command', delete=False, newline='\n'
+        ) as tf:
+            cmd_path = tf.name
+            tf.write('#!/bin/sh\n')
+            tf.write('trap \'rm -f -- "$0"\' EXIT\n')
+            tf.write('printf \'\\033]0;%s\\007\' {}\n'.format(shlex.quote(title)))
+            tf.write('cd {} || exit 1\n'.format(shlex.quote(os.getcwd())))
+            tf.write('export PATH={}\n'.format(shlex.quote(os.environ.get('PATH', ''))))
+            tf.write('{}\n'.format(' '.join(shlex.quote(str(a)) for a in script_args)))
+        os.chmod(cmd_path, 0o700)
+        res = subprocess.run(
+            ['open', '-a', 'Terminal', cmd_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return True
+    except OSError:
+        pass
+    if cmd_path:
+        try:
+            os.remove(cmd_path)
+        except OSError:
+            pass
+    return False
+
+
 def spawn_worker(title, script_args):
     """
-    Spawns a worker command in a new terminal window or falls back to background process.
+    Spawns a worker command in a new terminal window (returning None) or falls back
+    to an inline child process in the current shell (returning the Popen object).
     script_args is a list of strings: [sys.executable, script_name, ...]
     """
     if os.name == 'nt':
-        cmd = 'start "{}" {}'.format(title, ' '.join('"{}"'.format(a) for a in script_args))
+        safe_title = title.replace('"', "'")
+        cmd = 'start "{}" {}'.format(safe_title, ' '.join('"{}"'.format(a) for a in script_args))
         subprocess.Popen(cmd, shell=True)
-    else:
-        term = find_linux_terminal()
-        if term == 'gnome-terminal':
+        return None
+
+    if sys.platform == 'darwin':
+        if _has_macos_gui() and _spawn_macos_terminal(title, script_args):
+            return None
+
+    term = find_linux_terminal()
+    if term is not None:
+        if term in ('gnome-terminal', 'kgx', 'ptyxis'):
             cmd = [term, '--title', title, '--'] + script_args
-            subprocess.Popen(cmd)
         elif term in ('konsole', 'alacritty'):
             cmd = [term, '--title', title, '-e'] + script_args
-            subprocess.Popen(cmd)
         elif term in ('xfce4-terminal', 'mate-terminal'):
-            cmd = [term, '--title={}'.format(title), '-e', ' '.join('"{}"'.format(a) for a in script_args)]
-            subprocess.Popen(cmd)
+            cmd = [term, '--title={}'.format(title), '-e', ' '.join(shlex.quote(str(a)) for a in script_args)]
         elif term in ('x-terminal-emulator', 'xterm'):
             cmd = [term, '-T', title, '-e'] + script_args
-            subprocess.Popen(cmd)
-        elif term == 'kitty':
+        elif term in ('kitty', 'foot'):
             cmd = [term, '--title', title] + script_args
-            subprocess.Popen(cmd)
-        else:
-            # Fallback for headless environments, servers without X11/Wayland, or missing terminal emulator
-            subprocess.Popen(script_args)
+        elif term == 'wezterm':
+            cmd = [term, 'start', '--'] + script_args
+        try:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return None
+        except OSError:
+            pass
+
+    # Fallback for headless environments, SSH sessions, or missing/unsupported terminal emulators
+    return subprocess.Popen(script_args, stdin=subprocess.DEVNULL)
 
 def load_param_config(params_path=None):
     """Dynamically loads the ParamConfig class from the given filename or default FEMDcoupler_params.py."""
@@ -423,6 +492,10 @@ def load_param_config(params_path=None):
         params_path += '.py'
         
     abs_params = os.path.abspath(params_path)
+    if not os.path.exists(abs_params):
+        script_candidate = os.path.join(SCRIPT_DIR, params_path)
+        if os.path.exists(script_candidate):
+            abs_params = script_candidate
     if not os.path.exists(abs_params):
         raise IOError("Parameter file not found: {}".format(abs_params))
         
@@ -457,7 +530,7 @@ _MD_PARAMETERS = {
     'lammps_equil_steps', 'lammps_equil_timestep', 'lammps_equil_temp',
     'lammps_equil_damp', 'lammps_equil_thickness', 'lammps_execution_mode',
     'lammps_local_command', 'lammps_cluster_srun_cmd',
-    'lammps_cluster_lammps_cmd', 'lammps_cluster_header'
+    'lammps_cluster_lammps_cmd', 'lammps_cluster_header', 'random_seed'
 }
 
 
@@ -699,7 +772,7 @@ def generate_json_configs(params_path=None):
         else:
             raise ValueError('FE model files ({} expanded) must be 1 shared file or one per setup ({}).'.format(len(flat), len(setup_inputs)))
 
-    json_files = []
+    json_files, pending = [], []
     for i in range(len(setup_inputs)):
         params_dict = {
             key: value for key, value in vars(Config).items()
@@ -719,6 +792,11 @@ def generate_json_configs(params_path=None):
         params_dict['output_file'] = abs_output
         if mode in ('multi_domain', 'combined'):
             params_dict['md_domains'] = _resolve_multidomain_params(params_dict, domain_files, mode == 'combined', i, len(setup_inputs))
+        elif isinstance(params_dict.get('random_seed'), list):
+            rs = params_dict['random_seed']
+            if len(rs) not in (1, len(setup_inputs)):
+                raise ValueError('random_seed has {} values, expected 1 or {}.'.format(len(rs), len(setup_inputs)))
+            params_dict['random_seed'] = rs[0 if len(rs) == 1 else i]
         fe_val = fe_setup_values[i]
         if fe_val is None:
             params_dict['fe_model_file'] = None
@@ -771,16 +849,42 @@ def generate_json_configs(params_path=None):
         else:
             _validate_round_md(params_dict)
         
+        pending.append((abs_output, params_dict))
+
+    _preflight_check([p for _, p in pending])
+    for abs_output, params_dict in pending:
         out_dir = os.path.dirname(abs_output)
-        if out_dir and not os.path.exists(out_dir):
-            os.makedirs(out_dir)
-            
+        if out_dir and not os.path.exists(out_dir): os.makedirs(out_dir)
         json_filename = "{}.json".format(abs_output)
-        with open(json_filename, 'w') as f:
-            json.dump(params_dict, f, indent=4)
+        with open(json_filename, 'w') as f: json.dump(params_dict, f, indent=4)
         json_files.append(os.path.abspath(json_filename))
-        
     return json_files
+
+def _preflight_check(configs):
+    """Validate required external tools (Gmsh, local LAMMPS) before spawning worker terminals."""
+    errors = []
+    if any(str(c.get('mesher', 'gmsh')).lower() == 'gmsh' for c in configs) and importlib.util.find_spec('gmsh') is None:
+        errors.append("Python package 'gmsh' not found. Install via 'pip install gmsh' (or in a venv / 'sudo apt update && sudo apt install python3-gmsh'), or set 'mesher' to 'abaqus_nogui' / 'abaqus_gui'.")
+    for c in configs:
+        for d in (c.get('md_domains') or [c]):
+            s = d.get('random_seed')
+            if s is not None and (isinstance(s, bool) or not isinstance(s, int) or s <= 0):
+                errors.append("random_seed must be a positive integer or None, got {!r}.".format(s))
+                break
+    cmds = list(dict.fromkeys(
+        d.get('lammps_local_command') or 'lmp'
+        for c in configs for d in (c.get('md_domains') or [c])
+        if (d.get('lammps_minimization') or d.get('lammps_equilibration')) and str(d.get('lammps_execution_mode', 'local')).lower() not in ('slurm', 'cluster')
+    ))
+    if cmds:
+        if SCRIPT_DIR not in sys.path: sys.path.insert(0, SCRIPT_DIR)
+        from create_lammps_preprocess import validate_lammps
+        for cmd in cmds:
+            try: validate_lammps(cmd)
+            except Exception as e: errors.append(str(e))
+    if errors:
+        sys.stderr.write("".join("Error: {}\n".format(e) for e in errors))
+        sys.exit(1)
 
 def main():
     if len(sys.argv) > 1:
@@ -788,7 +892,12 @@ def main():
             execute_fe_worker(sys.argv[2])
             return
         if sys.argv[1] == '--md_worker':
-            run_md_domains(sys.argv[2])
+            try:
+                run_md_domains(sys.argv[2])
+            except Exception:
+                traceback.print_exc()
+                _pause_on_console_error()
+                sys.exit(1)
             return
 
     # Check for direct .json configuration inputs
@@ -828,21 +937,52 @@ def main():
         print("No valid JSON configuration files found. Execution aborted.")
         sys.exit(1)
         
+    config_pairs = []
+    for jf in json_files:
+        with open(jf) as f: config_pairs.append((jf, json.load(f)))
+    if has_json_arg: _preflight_check([cfg for _, cfg in config_pairs])
+
     print("Found {} pair(s). Spawning {} consoles (1 FE and 1 MD per pair)...".format(len(json_files), len(json_files)*2))
     
-    if os.name != 'nt' and find_linux_terminal() is None:
-        print("[Runner] No graphical terminal emulator detected or running in headless mode. Spawning workers in background...")
+    if os.name != 'nt' and not _has_macos_gui() and find_linux_terminal() is None:
+        print("[Runner] No graphical terminal emulator detected or running in headless mode. Running workers in parallel in this shell...")
 
     # 2. For each pair, spawn exactly one MD console and one FE console
-    for jfile in json_files:
+    inline_workers = []
+    run_script = os.path.join(SCRIPT_DIR, "FEMDcoupler_run.py")
+    md_script = os.path.join(SCRIPT_DIR, "create_anchors_cut_notch.py")
+    for jfile, config in config_pairs:
         base = os.path.basename(jfile)
-        with open(jfile) as config_file:
-            config = json.load(config_file)
-        md_command = [sys.executable, "FEMDcoupler_run.py", "--md_worker", jfile] if config.get('md_domains') else [sys.executable, "create_anchors_cut_notch.py", jfile]
-        spawn_worker("MD Processing ({})".format(base), md_command)
-        spawn_worker("FE Processing ({})".format(base), [sys.executable, "FEMDcoupler_run.py", "--fe_worker", jfile])
-            
-    print("All worker consoles have been successfully dispatched. This central orchestrator will now exit.")
+        md_command = [sys.executable, run_script, "--md_worker", jfile] if config.get('md_domains') else [sys.executable, md_script, jfile]
+        md_proc = spawn_worker("MD Processing ({})".format(base), md_command)
+        if md_proc is not None:
+            inline_workers.append(("MD Processing ({})".format(base), md_proc))
+        fe_proc = spawn_worker("FE Processing ({})".format(base), [sys.executable, run_script, "--fe_worker", jfile])
+        if fe_proc is not None:
+            inline_workers.append(("FE Processing ({})".format(base), fe_proc))
+
+    if inline_workers:
+        failures = []
+        try:
+            for label, proc in inline_workers:
+                rc = proc.wait()
+                if rc != 0:
+                    failures.append((label, rc))
+        except KeyboardInterrupt:
+            for _, proc in inline_workers:
+                if proc.poll() is None:
+                    proc.terminate()
+            for _, proc in inline_workers:
+                if proc.poll() is None:
+                    proc.wait()
+            sys.exit(130)
+        if failures:
+            details = ", ".join("{} (exit code {})".format(label, rc) for label, rc in failures)
+            sys.stderr.write("Worker process failed: {}\n".format(details))
+            sys.exit(1)
+        print("All worker processes have finished successfully.")
+    else:
+        print("All worker consoles have been successfully dispatched. This central orchestrator will now exit.")
 
 if __name__ == '__main__':
     main()

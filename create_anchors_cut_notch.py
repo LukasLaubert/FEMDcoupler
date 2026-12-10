@@ -60,6 +60,13 @@ if params.get('md_domains'):
         params['lammps_cluster_dir'] = _outer_params['lammps_cluster_dir']
     params.pop('md_domains', None)
 
+random_seed = params.get('random_seed')
+if random_seed is not None and (isinstance(random_seed, bool) or not isinstance(random_seed, int) or random_seed <= 0):
+    raise ValueError('random_seed must be a positive integer or None, got {!r}.'.format(random_seed))
+_effective_seed = random_seed if random_seed is not None else random.SystemRandom().randint(1, 900000000)
+random.seed(_effective_seed)
+params['_resolved_random_seed'] = _effective_seed
+
 # --- FE file-mode extent resolver (CAD file replaces numerics) ---
 try:
     _string_types = basestring  # py2 kernel: JSON strings are unicode
@@ -2183,7 +2190,7 @@ def run_anchor_cut_process():
              sys.stdout = tee_obj.stdout
              tee_obj.file.close()
         
-        if sys.exc_info()[0] is not None:
+        if sys.exc_info()[0] is not None and sys.stdin is not None and sys.stdin.isatty():
             try:
                 if sys.version_info[0] < 3:
                     raw_input("Process ended with errors. Press Enter to close this window...")

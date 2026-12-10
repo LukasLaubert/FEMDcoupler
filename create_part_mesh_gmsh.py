@@ -37,7 +37,6 @@ if params.get('md_domains') and not params.get('md_domain_bounds'):
     if os.path.exists(group_file):
         with open(group_file, 'r') as gf: geom = json.load(gf)
         params['md_domain_bounds'] = geom.get('md_domain_bounds', [])
-        params['md_fracture_domains'] = geom.get('md_domains', [])
     else:
         raise RuntimeError('Multi-domain meshing requires domain bounds. Run via FEMDcoupler_run.py or provide md_domain_bounds.')
 
@@ -314,7 +313,7 @@ def map_3d(cx, cy):
 # --- Round MD regions (md_region_shape = "round") ---
 def _resolve_round_specs(params, boxes, is_2d_mode, drop_ax, bridge_t, tol_v):
     """Per-domain round descriptors in model space; None for box domains."""
-    doms = params.get('md_fracture_domains') or params.get('md_domains') or []
+    doms = params.get('md_domains') or []
     global_shape = str(params.get('md_region_shape', 'box')).lower()
     shapes = []
     for index in range(len(boxes)):
@@ -527,7 +526,7 @@ fracture_regions = []
 def _add_fracture_box(lo, hi):
     if not any(all(abs(a - b) <= tol for a, b in zip(lo + hi, elo + ehi)) for elo, ehi in fracture_regions):
         fracture_regions.append((lo, hi))
-fracture_domains = params.get('md_fracture_domains') or ([params] if (any(w is not None for w in params.get('cut_width', [None]*3)) or params.get('notch_width') is not None) else [])
+fracture_domains = params.get('md_domains') or ([params] if (any(w is not None for w in params.get('cut_width', [None]*3)) or params.get('notch_width') is not None) else [])
 for index, fracture in enumerate(fracture_domains):
     margin = params['default_mesh_size'] * 10
     cuts = [(i, w, (fracture.get('cut_shift', [None]*3)[i] or 0))
