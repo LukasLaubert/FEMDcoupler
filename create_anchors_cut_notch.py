@@ -431,6 +431,8 @@ def _apply_md_system_positioning(parsed_data, md_center_coords, fe_min_coords, f
       - number: shifts center of MD box to this exact coordinate.
     Strictly preserves box size and relative atom positions.
     """
+    if md_center_coords is not None and not isinstance(md_center_coords, (list, tuple, bool)):
+        md_center_coords = [md_center_coords] * 3
     if not md_center_coords or not any(v is not None and str(v).lower() != 'none' for v in md_center_coords):
         return [0.0, 0.0, 0.0]
 
@@ -866,28 +868,34 @@ def _cut_long_bonds_in_non_periodic_dims(parsed_data, fe_min_coords_in, fe_max_c
 # ==============================================================================
 # Anchor region logic
 # ==============================================================================
+def _anchor_inner_margin(buff_thick, tol_val):
+    return max(tol_val, min(1e-3, 1e-3 * buff_thick))
+
+
 def _determine_anchor_regions(box_dims, d_min_coords, d_max_coords, buff_thick, tol_val, round_spec=None):
+    margin = _anchor_inner_margin(buff_thick, tol_val)
     if round_spec is not None:
-        return [{'round': True, 'spec': round_spec, 'thickness': buff_thick}]
+        return [{'round': True, 'spec': round_spec, 'thickness': buff_thick, 'margin': margin}]
     regions = []
     if not box_dims or not all(k in box_dims for k in ['x', 'y', 'z']): return regions
-    if d_min_coords[0] is not None: regions.append({'dim': 0, 'type': 'min', 'range': [box_dims['x'][0] - tol_val, box_dims['x'][0] + buff_thick + tol_val]})
-    if d_max_coords[0] is not None: regions.append({'dim': 0, 'type': 'max', 'range': [box_dims['x'][1] - buff_thick - tol_val, box_dims['x'][1] + tol_val]})
-    if d_min_coords[1] is not None: regions.append({'dim': 1, 'type': 'min', 'range': [box_dims['y'][0] - tol_val, box_dims['y'][0] + buff_thick + tol_val]})
-    if d_max_coords[1] is not None: regions.append({'dim': 1, 'type': 'max', 'range': [box_dims['y'][1] - buff_thick - tol_val, box_dims['y'][1] + tol_val]})
-    if d_min_coords[2] is not None: regions.append({'dim': 2, 'type': 'min', 'range': [box_dims['z'][0] - tol_val, box_dims['z'][0] + buff_thick + tol_val]})
-    if d_max_coords[2] is not None: regions.append({'dim': 2, 'type': 'max', 'range': [box_dims['z'][1] - buff_thick - tol_val, box_dims['z'][1] + tol_val]})
+    if d_min_coords[0] is not None: regions.append({'dim': 0, 'type': 'min', 'range': [box_dims['x'][0] - tol_val, box_dims['x'][0] + buff_thick - margin]})
+    if d_max_coords[0] is not None: regions.append({'dim': 0, 'type': 'max', 'range': [box_dims['x'][1] - buff_thick + margin, box_dims['x'][1] + tol_val]})
+    if d_min_coords[1] is not None: regions.append({'dim': 1, 'type': 'min', 'range': [box_dims['y'][0] - tol_val, box_dims['y'][0] + buff_thick - margin]})
+    if d_max_coords[1] is not None: regions.append({'dim': 1, 'type': 'max', 'range': [box_dims['y'][1] - buff_thick + margin, box_dims['y'][1] + tol_val]})
+    if d_min_coords[2] is not None: regions.append({'dim': 2, 'type': 'min', 'range': [box_dims['z'][0] - tol_val, box_dims['z'][0] + buff_thick - margin]})
+    if d_max_coords[2] is not None: regions.append({'dim': 2, 'type': 'max', 'range': [box_dims['z'][1] - buff_thick + margin, box_dims['z'][1] + tol_val]})
     return regions
 
 def _is_atom_in_anchor_regions(atom_data, anchor_regions, tol_val):
     coords = [atom_data['x'], atom_data['y'], atom_data['z']]
     for region in anchor_regions:
         if region.get('round'):
-            if _round_radius_of(coords, region['spec']) >= region['spec']['radius'] - region['thickness'] - tol_val:
+            margin = region.get('margin', _anchor_inner_margin(region['thickness'], tol_val))
+            if _round_radius_of(coords, region['spec']) >= region['spec']['radius'] - region['thickness'] + margin:
                 return True
             continue
         dim_coord = coords[region['dim']]
-        if dim_coord >= region['range'][0] - tol_val and dim_coord <= region['range'][1] + tol_val: 
+        if dim_coord >= region['range'][0] and dim_coord <= region['range'][1]: 
             return True
     return False
 
@@ -1118,16 +1126,17 @@ def _get_atom_region_signature(atom_coords, box_dims, bridge_thick, tol_val, act
     """
     sig = [0, 0, 0]
     axes_keys = ['x', 'y', 'z']
+    margin = _anchor_inner_margin(bridge_thick, tol_val)
     
     for i, axis in enumerate(axes_keys):
         lo, hi = box_dims[axis][0], box_dims[axis][1]
         val = atom_coords[i]
         
         # Check Lower Bridge (only if this specific side has a bridge)
-        if active_sides_map[i]['min'] and val <= lo + bridge_thick + tol_val:
+        if active_sides_map[i]['min'] and val <= lo + bridge_thick - margin:
             sig[i] = -1
         # Check Upper Bridge (only if this specific side has a bridge)
-        elif active_sides_map[i]['max'] and val >= hi - bridge_thick - tol_val:
+        elif active_sides_map[i]['max'] and val >= hi - bridge_thick + margin:
             sig[i] = 1
         # Else remains 0 (Middle or Inactive/PBC boundary)
         

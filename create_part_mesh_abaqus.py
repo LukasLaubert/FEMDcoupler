@@ -2982,6 +2982,8 @@ def run_meshing_process():
             # Apply md_center_coords shift to box bounds if reading original (non-preprocessed) file
             if not (do_pre or do_post or do_equil):
                 md_center = params.get('md_center_coords')
+                if md_center is not None and not isinstance(md_center, (list, tuple, bool)):
+                    md_center = [md_center] * 3
                 if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
                     axes = ['x', 'y', 'z']
                     for i, ax in enumerate(axes):

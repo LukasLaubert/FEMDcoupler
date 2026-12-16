@@ -162,6 +162,8 @@ else:
     # Apply md_center_coords shift to bounds if reading original (non-preprocessed) file
     if not (do_pre or do_post or do_equil):
         md_center = params.get('md_center_coords')
+        if md_center is not None and not isinstance(md_center, (list, tuple, bool)):
+            md_center = [md_center] * 3
         if md_center and any(v is not None and str(v).lower() != 'none' for v in md_center):
             axes = ['x', 'y', 'z']
             for i, ax in enumerate(axes):
@@ -1999,9 +2001,9 @@ def postprocess_inp(inp_path, params, l_min, l_max, is_2d):
     
     out_lines.append("*Node\n")
     for old_id in sorted(kept_node_ids):
-        coords = nodes[old_id]
+        coords = [0.0 if abs(v) < 1e-12 else v for v in nodes[old_id]]
         new_id = node_mapping[old_id]
-        out_lines.append(f"{new_id}, {coords[0]:.6g}, {coords[1]:.6g}, {coords[2]:.6g}\n")
+        out_lines.append(f"{new_id}, {coords[0]:.9g}, {coords[1]:.9g}, {coords[2]:.9g}\n")
         
     # Group kept elements by type and map Gmsh element types to match Abaqus backend
     type_mapping = {

@@ -574,15 +574,18 @@ def adjust_node_coordinates(nodes_dict, groups, direction, tolerance):
         selected_values = {}
         for idx in non_processing_indices:
             counter = Counter(coord_values[idx])
-            selected_values[idx] = counter.most_common(1)[0][0]
+            val = counter.most_common(1)[0][0]
+            selected_values[idx] = 0.0 if abs(val) < 1e-12 else val
         
         # Apply adjustments
         for node_id in node_ids:
             adjusted = False
             for idx in non_processing_indices:
-                if abs(updated_nodes[node_id][idx] - selected_values[idx]) > 1e-12:
-                    updated_nodes[node_id][idx] = selected_values[idx]
-                    adjusted = True
+                target = selected_values[idx]
+                if updated_nodes[node_id][idx] != target:
+                    if abs(updated_nodes[node_id][idx] - target) > 1e-12:
+                        adjusted = True
+                    updated_nodes[node_id][idx] = target
             if adjusted:
                 adjustment_count += 1
     

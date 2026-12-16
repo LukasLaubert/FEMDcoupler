@@ -1,5 +1,9 @@
 # FEMDcoupler
 
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.17094376-blue.svg)](https://doi.org/10.5281/zenodo.17094376)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 FEMDcoupler is a pre-processing toolkit for generating coupled Finite Element (FE) and Molecular Dynamics (MD) models. It creates simulation-ready systems by integrating one or multiple MD cores with a surrounding FE domain, supporting features like pre-cracks and periodic boundaries.
 The workflow is orchestrated through a series of Python scripts that use Gmsh or Abaqus for FE mesh generation and perform data manipulation on LAMMPS data files.
 
